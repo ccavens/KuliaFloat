@@ -40,6 +40,8 @@ RECONNECT_DELAY_S  = 3.0             # seconds between auto-reconnect attempts
 POLL_INTERVAL_MS   = 50              # Tk queue poll rate (ms) — 20 Hz is plenty for 1 Hz telemetry
 PLOT_MAX_POINTS    = 600             # cap on live chart history
 
+COMP_HOLD_DURATION_S = 30            # must match firmware COMP_HOLD_DURATION_S
+
 
 # ── TCP client (background thread) ──────────────────────────────────────────
 
@@ -131,16 +133,16 @@ class TopsideApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("HPA Float — Topside Control")
-        self.minsize(900, 600)
+        self.minsize(1100, 700)
 
         self._client: FloatClient | None = None
         self._rx_queue: queue.Queue      = queue.Queue()
 
-        # Telemetry / profile state
-        self._live_history: list[tuple[float, float]] = []   # (t_s, depth_m) from telemetry stream
-        self._profile_buf:  list[dict]                = []   # samples from current profile_begin/end
-        self._last_profile: list[dict]                = []   # last completed profile
-        self._last_profile_num: int                   = 0
+        # Live telemetry history for chart
+        self._live_history: list[tuple[float, float]] = []   # (t_s, depth_m)
+
+        # Competition packet log (all comp_packet dicts from current run)
+        self._comp_packets: list[dict] = []
 
         self._build_ui()
         self._poll_queue()
@@ -169,79 +171,77 @@ class TopsideApp(tk.Tk):
         self._status_lbl = ttk.Label(conn, textvariable=self._status_var, foreground="red", font=("", 11, "bold"))
         self._status_lbl.pack(side="left", padx=14)
 
-        # Body: left panel + right plot
+        # Body
         body = ttk.Frame(self)
         body.pack(fill="both", expand=True, padx=8, pady=4)
 
-        left = ttk.Frame(body, width=320)
+        # Left sidebar: live telemetry + manual controls + message log
+        left = ttk.Frame(body, width=300)
         left.pack(side="left", fill="y", padx=(0, 8))
         left.pack_propagate(False)
 
         self._build_telemetry(left)
-        self._build_commands(left)
+        self._build_manual_controls(left)
         self._build_log(left)
 
+        # Right: notebook with Competition and Test tabs
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True)
-        self._build_chart(right)
+
+        self._notebook = ttk.Notebook(right)
+        self._notebook.pack(fill="both", expand=True)
+
+        comp_tab = ttk.Frame(self._notebook)
+        test_tab = ttk.Frame(self._notebook)
+        self._notebook.add(comp_tab, text="  Competition Mode  ")
+        self._notebook.add(test_tab, text="  Test Mode  ")
+
+        self._build_competition_tab(comp_tab)
+        self._build_test_tab(test_tab)
 
     def _build_telemetry(self, parent):
-        frame = ttk.LabelFrame(parent, text="Telemetry", padding=8)
+        frame = ttk.LabelFrame(parent, text="Live Telemetry", padding=8)
         frame.pack(fill="x", pady=(0, 6))
 
         self._telem: dict[str, tk.StringVar] = {}
         rows = [
-            ("Depth",     "depth_m",       "m"),
-            ("Pressure",  "pressure_mbar", "mbar"),
-            ("Temp",      "temp_c",        "°C"),
-            ("Position",  "pos_steps",     "steps"),
+            ("Depth",    "depth_m",       "m"),
+            ("Pressure", "pressure_mbar", "mbar"),
+            ("Temp",     "temp_c",        "°C"),
+            ("Position", "pos_steps",     "steps"),
         ]
         for label, key, unit in rows:
             r = ttk.Frame(frame)
             r.pack(fill="x", pady=1)
-            ttk.Label(r, text=f"{label}:", width=11, anchor="w").pack(side="left")
+            ttk.Label(r, text=f"{label}:", width=10, anchor="w").pack(side="left")
             v = tk.StringVar(value="—")
             self._telem[key] = v
             ttk.Label(r, textvariable=v, width=10, anchor="e",
-                      font=("Courier", 13, "bold")).pack(side="left")
+                      font=("Courier", 12, "bold")).pack(side="left")
             ttk.Label(r, text=f" {unit}", anchor="w", foreground="gray").pack(side="left")
 
-        self._profile_lbl_var = tk.StringVar(value="Mission: idle")
-        ttk.Label(frame, textvariable=self._profile_lbl_var,
-                  foreground="gray").pack(anchor="w", pady=(6, 0))
-
-    def _build_commands(self, parent):
-        frame = ttk.LabelFrame(parent, text="Commands", padding=8)
+    def _build_manual_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="Manual Controls", padding=8)
         frame.pack(fill="x", pady=(0, 6))
 
         def row(*pairs):
             r = ttk.Frame(frame)
             r.pack(fill="x", pady=2)
             for label, cmd in pairs:
-                ttk.Button(r, text=label, command=cmd, width=13).pack(side="left", padx=2)
+                ttk.Button(r, text=label, command=cmd, width=12).pack(side="left", padx=2)
 
         row(("Ping",    lambda: self._send({"cmd": "ping"})),
             ("Status",  lambda: self._send({"cmd": "status"})))
         row(("Extend",  lambda: self._send({"cmd": "extend"})),
             ("Retract", lambda: self._send({"cmd": "retract"})))
 
-        # Manual step control
         step_r = ttk.Frame(frame)
         step_r.pack(fill="x", pady=2)
         ttk.Label(step_r, text="Steps:").pack(side="left")
         self._step_var = tk.StringVar(value="100")
         ttk.Entry(step_r, textvariable=self._step_var, width=7).pack(side="left", padx=4)
-        ttk.Button(step_r, text="▲ Extend",  command=lambda: self._manual_step(+1), width=10).pack(side="left", padx=2)
-        ttk.Button(step_r, text="▼ Retract", command=lambda: self._manual_step(-1), width=10).pack(side="left", padx=2)
-
-        row(("▶ Profile 1", lambda: self._send({"cmd": "profile", "num": 1})),
-            ("▶ Profile 2", lambda: self._send({"cmd": "profile", "num": 2})))
-        row(("■ Abort",     lambda: self._send({"cmd": "abort"})),
-            ("⟳ Resend",    lambda: self._send({"cmd": "resend"})))
-
-        # Export button
-        ttk.Button(frame, text="💾  Save Last Profile CSV",
-                   command=self._save_csv).pack(fill="x", pady=(6, 2))
+        ttk.Button(step_r, text="▲ Ext",  command=lambda: self._manual_step(+1), width=8).pack(side="left", padx=2)
+        ttk.Button(step_r, text="▼ Ret",  command=lambda: self._manual_step(-1), width=8).pack(side="left", padx=2)
 
     def _build_log(self, parent):
         frame = ttk.LabelFrame(parent, text="Message Log", padding=4)
@@ -249,22 +249,154 @@ class TopsideApp(tk.Tk):
 
         self._log = scrolledtext.ScrolledText(
             frame, font=("Courier", 9), state="disabled",
-            wrap="word", height=12
+            wrap="word", height=10
         )
         self._log.pack(fill="both", expand=True)
-
-        # Tag colours for log entries
         self._log.tag_config("out",  foreground="#0066cc")
         self._log.tag_config("err",  foreground="#cc0000")
         self._log.tag_config("sys",  foreground="#888888")
         self._log.tag_config("info", foreground="#006600")
 
-    def _build_chart(self, parent):
-        frame = ttk.LabelFrame(parent, text="Live Depth", padding=4)
-        frame.pack(fill="both", expand=True)
+    # ── Competition tab ───────────────────────────────────────────────────────
 
+    def _build_competition_tab(self, parent):
+        # Top: status row + chart side by side
+        top = ttk.Frame(parent)
+        top.pack(fill="both", expand=True)
+
+        # Status panel (left of chart)
+        status_frame = ttk.LabelFrame(top, text="Run Status", padding=10)
+        status_frame.pack(side="left", fill="y", padx=(8, 4), pady=8)
+
+        # Profile indicator
+        self._comp_profile_var = tk.StringVar(value="Profile: —")
+        ttk.Label(status_frame, textvariable=self._comp_profile_var,
+                  font=("", 13, "bold")).pack(anchor="w", pady=(0, 4))
+
+        # State indicator
+        self._comp_state_var = tk.StringVar(value="State: —")
+        ttk.Label(status_frame, textvariable=self._comp_state_var,
+                  font=("Courier", 12)).pack(anchor="w", pady=(0, 8))
+
+        # Hold timer
+        self._comp_hold_var = tk.StringVar(value="Hold: —")
+        ttk.Label(status_frame, textvariable=self._comp_hold_var,
+                  font=("Courier", 12)).pack(anchor="w", pady=(0, 12))
+
+        # Pass/fail grid
+        ttk.Label(status_frame, text="Hold Results:", font=("", 10, "bold")).pack(anchor="w")
+        pf_grid = ttk.Frame(status_frame)
+        pf_grid.pack(anchor="w", pady=(4, 12))
+
+        self._hold_vars: dict[str, tk.StringVar] = {}
+        self._hold_lbls: dict[str, ttk.Label]    = {}
+        holds = [
+            ("p1_bottom",  "P1 Bottom"),
+            ("p1_surface", "P1 Surface"),
+            ("p2_bottom",  "P2 Bottom"),
+            ("p2_surface", "P2 Surface"),
+        ]
+        for row_idx, (key, label) in enumerate(holds):
+            ttk.Label(pf_grid, text=f"{label}:", width=12, anchor="w").grid(
+                row=row_idx, column=0, sticky="w", pady=2)
+            v = tk.StringVar(value="●")
+            lbl = ttk.Label(pf_grid, textvariable=v, font=("Courier", 12, "bold"),
+                            foreground="gray", width=4)
+            lbl.grid(row=row_idx, column=1, sticky="w", padx=(4, 0))
+            self._hold_vars[key] = v
+            self._hold_lbls[key] = lbl
+
+        # Fault alert (hidden until fault)
+        self._fault_var = tk.StringVar(value="")
+        self._fault_lbl = tk.Label(status_frame, textvariable=self._fault_var,
+                                   font=("", 10, "bold"), foreground="white",
+                                   background="#cc0000", wraplength=200,
+                                   justify="left", padx=6, pady=4)
+        # Not packed yet — revealed on fault
+
+        # Buttons
+        self._btn_start_comp = ttk.Button(status_frame, text="▶  Start Competition",
+                                          command=self._start_competition)
+        self._btn_start_comp.pack(fill="x", pady=(0, 4))
+        ttk.Button(status_frame, text="■  Abort",
+                   command=lambda: self._send({"cmd": "abort"})).pack(fill="x")
+
+        # Save CSV
+        ttk.Button(status_frame, text="💾  Save Packet Log CSV",
+                   command=self._save_comp_csv).pack(fill="x", pady=(12, 0))
+
+        # Chart (right of status)
+        chart_frame = ttk.LabelFrame(top, text="Live Depth", padding=4)
+        chart_frame.pack(side="left", fill="both", expand=True, padx=(4, 8), pady=8)
+        self._build_chart(chart_frame)
+
+        # Bottom: packet log (full width)
+        log_frame = ttk.LabelFrame(parent, text="Packet Log  (1 Hz · judge-reviewable)", padding=4)
+        log_frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        self._comp_log = scrolledtext.ScrolledText(
+            log_frame, font=("Courier", 9), state="disabled",
+            wrap="none", height=10
+        )
+        self._comp_log.pack(fill="both", expand=True)
+        self._comp_log.tag_config("in_range",  foreground="#006600")
+        self._comp_log.tag_config("out_range", foreground="#cc4400")
+        self._comp_log.tag_config("fault_row", foreground="white", background="#cc0000")
+        self._comp_log.tag_config("hdr",       foreground="#444444")
+
+        # Header line
+        self._comp_log_append(
+            f"{'Timestamp':<10}  {'Profile':<7}  {'State':<14}  "
+            f"{'Depth(m)':<10}  {'Hold(s)':<8}  In-range",
+            tag="hdr"
+        )
+        self._comp_log_append("─" * 76, tag="hdr")
+
+    def _build_test_tab(self, parent):
+        # Parameters panel
+        params = ttk.LabelFrame(parent, text="Test Parameters", padding=12)
+        params.pack(fill="x", padx=12, pady=12)
+
+        ttk.Label(params, text="Target depth (m):", width=20, anchor="w").grid(
+            row=0, column=0, sticky="w", pady=4)
+        self._test_depth_var = tk.StringVar(value="1.0")
+        ttk.Entry(params, textvariable=self._test_depth_var, width=8,
+                  font=("Courier", 12)).grid(row=0, column=1, sticky="w", padx=8)
+
+        ttk.Label(params, text="Hold duration (s):", width=20, anchor="w").grid(
+            row=1, column=0, sticky="w", pady=4)
+        self._test_hold_var = tk.StringVar(value="10")
+        ttk.Entry(params, textvariable=self._test_hold_var, width=8,
+                  font=("Courier", 12)).grid(row=1, column=1, sticky="w", padx=8)
+
+        btn_row = ttk.Frame(params)
+        btn_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Button(btn_row, text="▶  Start Test",
+                   command=self._start_test).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="■  Abort",
+                   command=lambda: self._send({"cmd": "abort"})).pack(side="left")
+
+        # State display
+        state_frame = ttk.LabelFrame(parent, text="Test State", padding=8)
+        state_frame.pack(fill="x", padx=12, pady=(0, 12))
+
+        self._test_state_var = tk.StringVar(value="—")
+        ttk.Label(state_frame, textvariable=self._test_state_var,
+                  font=("Courier", 14, "bold")).pack(anchor="w")
+
+        # Chart
+        chart_frame = ttk.LabelFrame(parent, text="Live Depth", padding=4)
+        chart_frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+        # Reuse the same chart widget — both tabs share the live depth chart
+        # We draw into the same figure; just embed a note here.
+        ttk.Label(chart_frame,
+                  text="Live depth chart is shared with Competition Mode tab.",
+                  foreground="gray").pack(pady=4)
+
+    def _build_chart(self, parent):
         if not HAS_MPL:
-            ttk.Label(frame,
+            ttk.Label(parent,
                       text="Install matplotlib for the live chart:\n\n  pip install matplotlib\n\nThen restart.",
                       justify="center", foreground="gray").pack(expand=True)
             return
@@ -273,14 +405,14 @@ class TopsideApp(tk.Tk):
         self._ax  = self._fig.add_subplot(111)
         self._ax.set_xlabel("Time (s)")
         self._ax.set_ylabel("Depth (m)")
-        self._ax.invert_yaxis()        # deeper = lower on screen — intuitive for a profiler
+        self._ax.invert_yaxis()
         self._ax.grid(True, alpha=0.3)
         self._fig.tight_layout(pad=1.5)
 
-        self._canvas = FigureCanvasTkAgg(self._fig, master=frame)
+        self._canvas = FigureCanvasTkAgg(self._fig, master=parent)
         self._canvas.get_tk_widget().pack(fill="both", expand=True)
 
-        self._live_line, = self._ax.plot([], [], "b-",  linewidth=1.5, label="Live")
+        self._live_line, = self._ax.plot([], [], "b-", linewidth=1.5, label="Live")
         self._ax.legend(loc="upper right", fontsize=8)
 
     # ── Connection ────────────────────────────────────────────────────────────
@@ -331,6 +463,50 @@ class TopsideApp(tk.Tk):
             n = 100 * sign
         self._send({"cmd": "step", "steps": n})
 
+    def _start_competition(self):
+        # Clear the packet log for a fresh run
+        self._comp_packets.clear()
+        self._comp_log.config(state="normal")
+        self._comp_log.delete("1.0", "end")
+        self._comp_log.config(state="disabled")
+        self._comp_log_append(
+            f"{'Timestamp':<10}  {'Profile':<7}  {'State':<14}  "
+            f"{'Depth(m)':<10}  {'Hold(s)':<8}  In-range",
+            tag="hdr"
+        )
+        self._comp_log_append("─" * 76, tag="hdr")
+
+        # Reset pass/fail indicators
+        for key in self._hold_vars:
+            self._hold_vars[key].set("●")
+            self._hold_lbls[key].config(foreground="gray")
+
+        # Hide any previous fault
+        self._fault_lbl.pack_forget()
+        self._fault_var.set("")
+
+        # Reset comp status labels
+        self._comp_profile_var.set("Profile: —")
+        self._comp_state_var.set("State: —")
+        self._comp_hold_var.set("Hold: —")
+
+        self._send({"cmd": "start_competition"})
+
+    def _start_test(self):
+        try:
+            depth = float(self._test_depth_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid Input", "Target depth must be a number (e.g. 1.5)")
+            return
+        try:
+            hold = int(self._test_hold_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid Input", "Hold duration must be a whole number (e.g. 10)")
+            return
+
+        self._test_state_var.set("DESCENDING")
+        self._send({"cmd": "start_test", "target_depth_m": depth, "hold_duration_s": hold})
+
     # ── Queue polling (Tk main thread) ────────────────────────────────────────
 
     def _poll_queue(self):
@@ -367,7 +543,6 @@ class TopsideApp(tk.Tk):
                     v = msg[key]
                     self._telem[key].set(f"{v:.3f}" if isinstance(v, float) else str(v))
 
-            # Append to live history and redraw chart
             depth = msg.get("depth_m", 0.0)
             t_s   = msg.get("t_ms", 0) / 1000.0
             self._live_history.append((t_s, depth))
@@ -376,48 +551,110 @@ class TopsideApp(tk.Tk):
             self._redraw_chart()
 
         elif t == "status":
-            active = msg.get("profile_active", False)
-            count  = msg.get("sample_count", 0)
-            self._profile_lbl_var.set(
-                f"Mission: {'ACTIVE' if active else 'idle'}  ({count} samples)"
-            )
+            mode = msg.get("mode", "NONE")
+            test_state = msg.get("test_state", "")
+            if mode == "TEST" and test_state:
+                self._test_state_var.set(test_state)
             self._log_line(
                 f"← status: {msg.get('msg','')}  "
-                f"pos={msg.get('pos_steps','?')} steps",
+                f"mode={mode}  pos={msg.get('pos_steps','?')} steps",
                 tag="info"
             )
 
-        elif t == "profile_begin":
-            self._profile_buf = []
-            self._last_profile_num = msg.get("profile_num", 0)
-            self._log_line(
-                f"━━ Profile {self._last_profile_num} incoming "
-                f"({msg.get('count', '?')} samples) ━━",
-                tag="info"
-            )
+        elif t == "comp_packet":
+            self._handle_comp_packet(msg)
 
-        elif t == "profile_sample":
-            self._profile_buf.append(msg)
+        elif t == "comp_status":
+            self._handle_comp_status(msg)
 
-        elif t == "profile_end":
-            self._last_profile = list(self._profile_buf)
-            self._profile_buf  = []
-            self._log_line(
-                f"━━ Profile {msg.get('profile_num','?')} complete — "
-                f"{len(self._last_profile)} samples ━━",
-                tag="info"
-            )
-            self._overlay_profile()
-            self._log_profile_summary()
+        elif t == "fault":
+            self._handle_fault(msg)
 
         else:
-            # Anything not explicitly handled — log it verbatim
+            # Log anything unrecognised verbatim
             self._log_line(f"← {json.dumps(msg)}")
+
+    def _handle_comp_packet(self, msg: dict):
+        self._comp_packets.append(msg)
+
+        profile   = msg.get("profile", 0)
+        state     = msg.get("state", "?")
+        depth     = msg.get("depth_m", 0.0)
+        elapsed   = msg.get("hold_elapsed_s", 0.0)
+        in_range  = msg.get("in_range", False)
+
+        ts = time.strftime("%H:%M:%S", time.localtime(time.time()))
+
+        # Update Competition tab live labels when in a hold state
+        if state in ("HOLD_BOTTOM", "HOLD_SURFACE"):
+            self._comp_hold_var.set(
+                f"Hold: {elapsed:.0f} / {COMP_HOLD_DURATION_S} s  "
+                f"{'✓' if in_range else '✗'}"
+            )
+
+        line = (
+            f"{ts:<10}  P{profile:<6}  {state:<14}  "
+            f"{depth:>8.3f} m  {elapsed:>6.1f} s  "
+            f"{'✓ IN' if in_range else '✗ OUT'}"
+        )
+        tag = "in_range" if in_range else "out_range"
+        self._comp_log_append(line, tag=tag)
+
+    def _handle_comp_status(self, msg: dict):
+        profile = msg.get("profile", 0)
+        state   = msg.get("state", "?")
+
+        self._comp_profile_var.set(f"Profile: {profile} of 2")
+        self._comp_state_var.set(f"State: {state}")
+
+        if state not in ("HOLD_BOTTOM", "HOLD_SURFACE"):
+            self._comp_hold_var.set("Hold: —")
+
+        # Update pass/fail indicators
+        result_map = {
+            "p1_bottom":  msg.get("hold_p1_bottom"),
+            "p1_surface": msg.get("hold_p1_surface"),
+            "p2_bottom":  msg.get("hold_p2_bottom"),
+            "p2_surface": msg.get("hold_p2_surface"),
+        }
+        for key, result in result_map.items():
+            if result == "PASS":
+                self._hold_vars[key].set("✓")
+                self._hold_lbls[key].config(foreground="#006600")
+            elif result == "FAIL":
+                self._hold_vars[key].set("✗")
+                self._hold_lbls[key].config(foreground="#cc0000")
+
+        if state == "COMPLETE":
+            self._comp_profile_var.set("Profile: COMPLETE ✓")
+            self._btn_start_comp.config(state="normal")
+
+    def _handle_fault(self, msg: dict):
+        reason  = msg.get("reason", "UNKNOWN")
+        t_ms    = msg.get("t_ms", 0)
+        depth   = msg.get("depth_m", 0.0)
+
+        fault_text = f"⚠ FAULT: {reason}\nt={t_ms} ms   depth={depth:.3f} m"
+        self._fault_var.set(fault_text)
+        self._fault_lbl.pack(fill="x", pady=(8, 0))
+
+        ts = time.strftime("%H:%M:%S", time.localtime(time.time()))
+        self._comp_log_append(
+            f"{ts:<10}  !! FAULT: {reason}  depth={depth:.3f} m  t={t_ms} ms",
+            tag="fault_row"
+        )
+        self._log_line(f"⚠ FAULT: {reason}  depth={depth:.3f} m", tag="err")
+
+        # Disable start button until next explicit start
+        self._btn_start_comp.config(state="disabled")
+
+        # Re-enable after brief delay so operator can start fresh
+        self.after(3000, lambda: self._btn_start_comp.config(state="normal"))
 
     # ── Chart ─────────────────────────────────────────────────────────────────
 
     def _redraw_chart(self):
-        if not HAS_MPL or not self._live_history:
+        if not HAS_MPL or not hasattr(self, "_live_line") or not self._live_history:
             return
         xs = [p[0] for p in self._live_history]
         ys = [p[1] for p in self._live_history]
@@ -426,18 +663,15 @@ class TopsideApp(tk.Tk):
         self._ax.autoscale_view()
         self._canvas.draw_idle()
 
-    def _overlay_profile(self):
-        """Draw the completed profile as a dashed red line over the live trace."""
-        if not HAS_MPL or not self._last_profile:
-            return
-        xs = [s.get("t_ms", 0) / 1000.0 for s in self._last_profile]
-        ys = [s.get("depth_m", 0.0)      for s in self._last_profile]
-        self._ax.plot(xs, ys, "r--", linewidth=1.2, alpha=0.7,
-                      label=f"Profile {self._last_profile_num}")
-        self._ax.legend(loc="upper right", fontsize=8)
-        self._canvas.draw_idle()
+    # ── Competition packet log ────────────────────────────────────────────────
 
-    # ── Log ───────────────────────────────────────────────────────────────────
+    def _comp_log_append(self, text: str, tag: str = ""):
+        self._comp_log.config(state="normal")
+        self._comp_log.insert("end", text + "\n", tag if tag else ())
+        self._comp_log.see("end")
+        self._comp_log.config(state="disabled")
+
+    # ── Message log ───────────────────────────────────────────────────────────
 
     def _log_line(self, text: str, tag: str = ""):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -446,47 +680,30 @@ class TopsideApp(tk.Tk):
         self._log.see("end")
         self._log.config(state="disabled")
 
-    def _log_profile_summary(self):
-        if not self._last_profile:
-            return
-        depths = [s.get("depth_m", 0.0) for s in self._last_profile]
-        max_d  = max(depths)
-        t0     = self._last_profile[0].get("t_ms", 0)
-        t1     = self._last_profile[-1].get("t_ms", 0)
-        dur_s  = (t1 - t0) / 1000.0
-        self._log_line(
-            f"   Max depth: {max_d:.3f} m   Duration: {dur_s:.1f} s   "
-            f"Samples: {len(self._last_profile)}",
-            tag="info"
-        )
-
     # ── CSV export ────────────────────────────────────────────────────────────
 
-    def _save_csv(self):
-        if not self._last_profile:
-            messagebox.showinfo("No Data", "No completed profile to save yet.")
+    def _save_comp_csv(self):
+        if not self._comp_packets:
+            messagebox.showinfo("No Data", "No competition packet log to save yet.")
             return
 
-        default_name = f"profile_{self._last_profile_num}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        default_name = f"competition_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
         path = filedialog.asksaveasfilename(
             defaultextension=".csv",
             filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
             initialfile=default_name,
-            title="Save Profile Data"
+            title="Save Competition Packet Log"
         )
         if not path:
             return
 
         try:
+            fieldnames = ["t_ms", "profile", "state", "depth_m", "hold_elapsed_s", "in_range"]
             with open(path, "w", newline="") as f:
-                writer = csv.DictWriter(
-                    f,
-                    fieldnames=["i", "t_ms", "depth_m", "pressure_mbar", "temp_c"],
-                    extrasaction="ignore"
-                )
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
                 writer.writeheader()
-                writer.writerows(self._last_profile)
-            self._log_line(f"💾  Saved {len(self._last_profile)} samples → {path}", tag="info")
+                writer.writerows(self._comp_packets)
+            self._log_line(f"💾  Saved {len(self._comp_packets)} packets → {path}", tag="info")
         except Exception as exc:
             messagebox.showerror("Save Failed", str(exc))
 

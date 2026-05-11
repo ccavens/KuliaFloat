@@ -6,166 +6,348 @@
 #include "comms.h"
 
 // =================================================================================
-// mission.cpp — Calibration state machine and continuous hover correction.
-// =================================================================================
-
-bool calActive    = false;
-bool hoverActive  = false;
-long neutralSteps = -1;
-long homeSteps    = -1;
-
-enum CalState { CAL_IDLE, CAL_SETTLING, CAL_MEASURING };
-static CalState      calState              = CAL_IDLE;
-static long          lastSurfaceSteps      = 0;
-static unsigned long calPhaseStartMs       = 0;
-static unsigned long hoverLastCorrectionMs = 0;
-
-// =================================================================================
-// CALIBRATION
-// =================================================================================
+// mission.cpp — Competition and Test mode state machines.
 //
-// Slowly retracts the plunger in CAL_STEP_INCREMENT increments.
-// After each move, waits CAL_SETTLE_MS for the float to reach equilibrium.
-// Records the last position where the float was still at the surface,
-// then backs off CAL_SURFACE_BACKOFF steps as a reliable surface margin.
+// Both modes share a single proportional depth controller (applyDepthControl).
+// The controller runs once per 1 Hz tick, applying a step correction proportional
+// to the depth error and clamped to DEPTH_CTRL_MAX_STEPS.
 //
-// Must be re-run each session — weight config changes between deployments.
-
-void startCalibration() {
-    hoverActive = false;  // stop hovering — calibration takes full motor control
-    // Move to extended first so every calibration starts from a consistent position.
-    moveToPosition(totalTravelSteps);
-    calActive        = true;
-    lastSurfaceSteps = currentSteps;
-    calPhaseStartMs  = millis();
-    calState         = CAL_SETTLING;
-    sendStatus("calibrating - starting scan from extended position");
-}
-
-static void updateCalibration(const SensorReading& r) {
-    unsigned long now = millis();
-
-    // Collapse settling into measurement in the same tick when ready.
-    if (calState == CAL_SETTLING) {
-        if (now - calPhaseStartMs < CAL_SETTLE_MS) return;
-        calState = CAL_MEASURING;
-    }
-
-    if (calState == CAL_MEASURING) {
-        if (r.depth_m <= CAL_SURFACE_DEPTH) {
-            // Still at surface — record this position and retract another increment
-            lastSurfaceSteps = currentSteps;
-
-            {
-                StaticJsonDocument<128> doc;
-                doc["type"]      = "cal_progress";
-                doc["depth_m"]   = r.depth_m;
-                doc["pos_steps"] = currentSteps;
-                doc["pos_pct"]   = posPercent();
-                char buf[128];
-                serializeJson(doc, buf);
-                sendLine(buf);
-            }
-
-            moveSteps(CAL_STEP_INCREMENT, -1);
-
-            if (limitRetTriggered()) {
-                // Ran out of travel without finding a sink point
-                calActive = false;
-                calState  = CAL_IDLE;
-                sendStatus("cal error - no sink detected across full travel range");
-                return;
-            }
-
-            calPhaseStartMs = millis();
-            calState        = CAL_SETTLING;
-
-        } else if (r.depth_m >= CAL_SINK_DEPTH) {
-            // Sinking detected — lastSurfaceSteps was the neutral point
-            neutralSteps = lastSurfaceSteps;
-            homeSteps    = neutralSteps + CAL_SURFACE_BACKOFF;
-            if (homeSteps > totalTravelSteps) homeSteps = totalTravelSteps;
-
-            moveToPosition(homeSteps);
-
-            calActive             = false;
-            calState              = CAL_IDLE;
-            hoverActive           = true;
-            hoverLastCorrectionMs = millis();
-
-            StaticJsonDocument<192> doc;
-            doc["type"]          = "cal_complete";
-            doc["neutral_steps"] = neutralSteps;
-            doc["home_steps"]    = homeSteps;
-            doc["home_pct"]      = posPercent();
-            doc["total_steps"]   = totalTravelSteps;
-            char buf[192];
-            serializeJson(doc, buf);
-            sendLine(buf);
-
-        } else {
-            // Depth between thresholds — ambiguous, settle more before deciding
-            calPhaseStartMs = millis();
-            calState        = CAL_SETTLING;
-        }
-    }
-}
-
-// =================================================================================
-// HOVER
-// =================================================================================
+// Competition state flow (per profile):
+//   DESCENDING → HOLD_BOTTOM (30 s continuous) → ASCENDING → HOLD_SURFACE (30 s)
+// After both profiles: COMPLETE. Surface breach at any point → FAULT.
 //
-// Runs after calibration. On each 1 Hz tick:
-//   - Skip if HOVER_COOLDOWN_MS hasn't elapsed (prevents oscillation).
-//   - Calculate depth error. Target is the surface (0 m).
-//   - Convert to steps via HOVER_GAIN. If result rounds to < 1, skip entirely —
-//     the motor cannot do fractional steps and attempting it stresses the driver.
-//   - Cap at HOVER_MAX_STEPS so no single correction overshoots.
+// Test state flow:
+//   DESCENDING → HOLDING (user duration) → ASCENDING → COMPLETE
+// =================================================================================
 
-static void updateHover(const SensorReading& r) {
-    if (millis() - hoverLastCorrectionMs < HOVER_COOLDOWN_MS) return;
+// --- Module state ----------------------------------------------------------------
 
-    float error = r.depth_m;  // target = 0 m (surface); positive = too deep
+static MissionMode mode      = MissionMode::NONE;
+static CompState   compState = CompState::IDLE;
+static TestState   testState = TestState::IDLE;
 
-    int steps = 0;
-    int dir   = 0;
+static int  profileNum    = 0;     // 1 or 2 during competition
+static bool descentBegun  = false; // guards surface-breach check
 
-    if (error > HOVER_DEADBAND_M) {
-        steps = (int)(error * HOVER_GAIN + 0.5f);
-        dir   = +1;  // extend — add buoyancy
-    } else if (error < -HOVER_DEADBAND_M) {
-        steps = (int)(-error * HOVER_GAIN + 0.5f);
-        dir   = -1;  // retract — reduce buoyancy
-    }
+// Hold timer — tracks continuous in-range time for the active hold phase
+static bool          holdInRange  = false;
+static unsigned long holdEnterMs  = 0;   // millis() when float last entered valid range
 
-    if (steps < 1) return;   // sub-step correction — ignore, can't do fractional steps
-    if (steps > HOVER_MAX_STEPS) steps = HOVER_MAX_STEPS;
+// Competition hold results [profile 0..1][hold 0..1]  (profile 1 = index 0)
+static HoldResult holdResults[2][2] = {};
 
+// Test mode
+static float         testTargetM    = 0.0f;
+static int           testHoldS      = 0;
+static unsigned long testHoldStartMs = 0;
+
+// Fault
+static bool        faultActive = false;
+static const char* faultReason = "";
+
+// --- Helpers ---------------------------------------------------------------------
+
+// error > 0: too shallow, need to sink → retract (dir = -1)
+// error < 0: too deep,   need to rise  → extend  (dir = +1)
+static void applyDepthControl(float error) {
+    if (fabsf(error) < DEPTH_CTRL_DEADBAND_M) return;
+    int steps = (int)fminf(fabsf(error) * DEPTH_CTRL_GAIN, (float)DEPTH_CTRL_MAX_STEPS);
+    if (steps < 1) return;
+    int dir = (error > 0) ? -1 : +1;
     moveSteps(steps, dir);
-    hoverLastCorrectionMs = millis();
+}
 
-    StaticJsonDocument<128> doc;
-    doc["type"]      = "hover_correction";
-    doc["depth_m"]   = r.depth_m;
-    doc["steps"]     = steps;
-    doc["direction"] = (dir > 0) ? "extend" : "retract";
-    char buf[128];
+static void resetHoldTimer() {
+    holdInRange = false;
+    holdEnterMs = 0;
+}
+
+// Called every tick while in a hold state. Updates timer, applies correction.
+// Returns elapsed seconds if continuously in range, else 0.
+static float tickHoldTimer(float effectiveDepth, float minM, float maxM, float targetM) {
+    bool inRange = (effectiveDepth >= minM && effectiveDepth <= maxM);
+
+    if (inRange && !holdInRange) {
+        holdEnterMs = millis();  // just entered valid range
+        holdInRange = true;
+    } else if (!inRange) {
+        holdInRange = false;     // left range — timer resets on next entry
+    }
+
+    applyDepthControl(targetM - effectiveDepth);
+    return holdInRange ? (millis() - holdEnterMs) / 1000.0f : 0.0f;
+}
+
+// --- Packet senders called from within missionUpdate ----------------------------
+
+static void sendCompPacket(const SensorReading& r, float elapsedS) {
+    StaticJsonDocument<256> doc;
+    doc["type"]           = "comp_packet";
+    doc["t_ms"]           = millis();
+    doc["profile"]        = profileNum;
+    doc["state"]          = compStateStr();
+    doc["depth_m"]        = r.depth_m;
+    doc["hold_elapsed_s"] = elapsedS;
+    doc["in_range"]       = holdInRange;
+    char buf[256];
     serializeJson(doc, buf);
     sendLine(buf);
+}
+
+static void sendCompStatus() {
+    StaticJsonDocument<320> doc;
+    doc["type"]    = "comp_status";
+    doc["profile"] = profileNum;
+    doc["state"]   = compStateStr();
+
+    auto encodeResult = [](JsonDocument& d, const char* key, int p, int h) {
+        if (!holdResults[p][h].attempted) d[key] = nullptr;
+        else d[key] = holdResults[p][h].passed ? "PASS" : "FAIL";
+    };
+    encodeResult(doc, "hold_p1_bottom",  0, 0);
+    encodeResult(doc, "hold_p1_surface", 0, 1);
+    encodeResult(doc, "hold_p2_bottom",  1, 0);
+    encodeResult(doc, "hold_p2_surface", 1, 1);
+
+    char buf[320];
+    serializeJson(doc, buf);
+    sendLine(buf);
+}
+
+static void sendFaultPacket(const SensorReading& r) {
+    StaticJsonDocument<192> doc;
+    doc["type"]    = "fault";
+    doc["reason"]  = faultReason;
+    doc["t_ms"]    = millis();
+    doc["depth_m"] = r.depth_m;
+    char buf[192];
+    serializeJson(doc, buf);
+    sendLine(buf);
+}
+
+// --- Competition state machine ---------------------------------------------------
+
+static void transitionComp(CompState next) {
+    compState = next;
+    resetHoldTimer();
+    sendCompStatus();
+}
+
+static void updateCompetition(const SensorReading& r) {
+    float bottomDepth  = r.depth_m + SENSOR_OFFSET_BOTTOM_M;
+    float surfaceDepth = r.depth_m - SENSOR_OFFSET_TOP_M;
+    float elapsedS     = 0.0f;
+
+    switch (compState) {
+
+        case CompState::DESCENDING: {
+            float error = COMP_BOTTOM_TARGET_M - bottomDepth;
+            if (fabsf(error) <= DEPTH_ARRIVAL_THRESHOLD_M) {
+                holdResults[profileNum - 1][0].attempted = true;
+                transitionComp(CompState::HOLD_BOTTOM);
+            } else {
+                applyDepthControl(error);
+            }
+            break;
+        }
+
+        case CompState::HOLD_BOTTOM: {
+            elapsedS = tickHoldTimer(bottomDepth,
+                                     COMP_BOTTOM_MIN_M, COMP_BOTTOM_MAX_M,
+                                     COMP_BOTTOM_TARGET_M);
+            if (elapsedS >= (float)COMP_HOLD_DURATION_S) {
+                holdResults[profileNum - 1][0].passed = true;
+                holdResults[profileNum - 1][1].attempted = true;
+                transitionComp(CompState::ASCENDING);
+            }
+            break;
+        }
+
+        case CompState::ASCENDING: {
+            float error = COMP_SURFACE_TARGET_M - surfaceDepth;
+            if (fabsf(error) <= DEPTH_ARRIVAL_THRESHOLD_M) {
+                transitionComp(CompState::HOLD_SURFACE);
+            } else {
+                applyDepthControl(error);
+            }
+            break;
+        }
+
+        case CompState::HOLD_SURFACE: {
+            elapsedS = tickHoldTimer(surfaceDepth,
+                                     COMP_SURFACE_MIN_M, COMP_SURFACE_MAX_M,
+                                     COMP_SURFACE_TARGET_M);
+            if (elapsedS >= (float)COMP_HOLD_DURATION_S) {
+                holdResults[profileNum - 1][1].passed = true;
+
+                if (profileNum < COMP_NUM_PROFILES) {
+                    profileNum++;
+                    transitionComp(CompState::DESCENDING);
+                } else {
+                    transitionComp(CompState::COMPLETE);
+                    mode = MissionMode::NONE;
+                    stepperOff();
+                    sendStatus("competition complete");
+                }
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+
+    sendCompPacket(r, elapsedS);
+}
+
+// --- Test state machine ----------------------------------------------------------
+
+static void updateTest(const SensorReading& r) {
+    switch (testState) {
+
+        case TestState::DESCENDING: {
+            float error = testTargetM - r.depth_m;
+            if (fabsf(error) <= DEPTH_ARRIVAL_THRESHOLD_M) {
+                testState    = TestState::HOLDING;
+                testHoldStartMs = millis();
+            } else {
+                applyDepthControl(error);
+            }
+            break;
+        }
+
+        case TestState::HOLDING: {
+            float elapsed = (millis() - testHoldStartMs) / 1000.0f;
+            if (elapsed >= (float)testHoldS) {
+                testState = TestState::ASCENDING;
+            }
+            break;
+        }
+
+        case TestState::ASCENDING: {
+            float error = TEST_SURFACE_TARGET_M - r.depth_m;
+            if (fabsf(error) <= DEPTH_ARRIVAL_THRESHOLD_M) {
+                testState = TestState::COMPLETE;
+                mode      = MissionMode::NONE;
+                stepperOff();
+                sendStatus("test complete");
+            } else {
+                applyDepthControl(error);
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
 }
 
 // =================================================================================
 // PUBLIC INTERFACE
 // =================================================================================
 
-void missionUpdate(const SensorReading& r) {
-    if (calActive)       updateCalibration(r);
-    else if (hoverActive) updateHover(r);
+void startCompetition() {
+    // Clear all prior state
+    memset(holdResults, 0, sizeof(holdResults));
+    faultActive  = false;
+    faultReason  = "";
+    descentBegun = false;
+
+    mode       = MissionMode::COMPETITION;
+    profileNum = 1;
+    transitionComp(CompState::DESCENDING);
+    descentBegun = true;
+}
+
+void startTest(float targetDepthM, int holdDurationS) {
+    faultActive  = false;
+    faultReason  = "";
+    descentBegun = false;
+
+    testTargetM  = targetDepthM;
+    testHoldS    = holdDurationS;
+    mode         = MissionMode::TEST;
+    testState    = TestState::DESCENDING;
+    descentBegun = true;
 }
 
 void missionAbort() {
-    calActive   = false;
-    calState    = CAL_IDLE;
-    hoverActive = false;
+    mode      = MissionMode::NONE;
+    compState = CompState::IDLE;
+    testState = TestState::IDLE;
+    descentBegun = false;
+    resetHoldTimer();
     stepperOff();
+}
+
+void missionUpdate(const SensorReading& r) {
+    if (mode == MissionMode::NONE) return;
+
+    // Surface breach check — only after descent has begun
+    if (descentBegun && compState != CompState::FAULT) {
+        float checkDepth = r.depth_m + SENSOR_OFFSET_BOTTOM_M;
+        if (checkDepth <= SURFACE_BREACH_THRESHOLD_M) {
+            faultActive = true;
+            faultReason = "SURFACE_BREACH";
+            stepperOff();
+            sendFaultPacket(r);
+            if (mode == MissionMode::COMPETITION) {
+                transitionComp(CompState::FAULT);
+            } else {
+                testState = TestState::IDLE;
+            }
+            mode = MissionMode::NONE;
+            return;
+        }
+    }
+
+    if (mode == MissionMode::COMPETITION) updateCompetition(r);
+    else if (mode == MissionMode::TEST)   updateTest(r);
+}
+
+// --- State accessors -------------------------------------------------------------
+
+MissionMode getMissionMode()     { return mode; }
+CompState   getCompState()       { return compState; }
+TestState   getTestState()       { return testState; }
+int         getCurrentProfile()  { return profileNum; }
+float       getHoldElapsedS()    { return holdInRange ? (millis() - holdEnterMs) / 1000.0f : 0.0f; }
+bool        isHoldInRange()      { return holdInRange; }
+bool        isFaultActive()      { return faultActive; }
+const char* getFaultReason()     { return faultReason; }
+
+HoldResult getHoldResult(int profile, int holdIdx) {
+    if (profile < 1 || profile > 2 || holdIdx < 0 || holdIdx > 1)
+        return {false, false};
+    return holdResults[profile - 1][holdIdx];
+}
+
+const char* missionModeStr() {
+    switch (mode) {
+        case MissionMode::COMPETITION: return "COMPETITION";
+        case MissionMode::TEST:        return "TEST";
+        default:                       return "NONE";
+    }
+}
+
+const char* compStateStr() {
+    switch (compState) {
+        case CompState::DESCENDING:    return "DESCENDING";
+        case CompState::HOLD_BOTTOM:   return "HOLD_BOTTOM";
+        case CompState::ASCENDING:     return "ASCENDING";
+        case CompState::HOLD_SURFACE:  return "HOLD_SURFACE";
+        case CompState::COMPLETE:      return "COMPLETE";
+        case CompState::FAULT:         return "FAULT";
+        default:                       return "IDLE";
+    }
+}
+
+const char* testStateStr() {
+    switch (testState) {
+        case TestState::DESCENDING: return "DESCENDING";
+        case TestState::HOLDING:    return "HOLDING";
+        case TestState::ASCENDING:  return "ASCENDING";
+        case TestState::COMPLETE:   return "COMPLETE";
+        default:                    return "IDLE";
+    }
 }

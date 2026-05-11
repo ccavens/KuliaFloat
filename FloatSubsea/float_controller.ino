@@ -41,7 +41,7 @@ void setup() {
     // the retracted limit first would make the float sink further before recovering.
     // Safe fallback: skip straight to extended so it always tries to surface.
     SensorReading boot = readSensor();
-    if (sOk && boot.depth_m > CAL_SURFACE_DEPTH) {
+    if (sOk && boot.depth_m > BOOT_SURFACE_DEPTH_M) {
         Serial.println("Homing: submerged at boot — driving to extended only");
         driveToLimit(+1);
         totalTravelSteps = currentSteps;
@@ -57,11 +57,11 @@ void setup() {
         Serial.print(totalTravelSteps);
         Serial.println(" half-steps");
     }
-    Serial.println("Holding at extended. Awaiting calibration command.");
 
     bool cOk = commsInit();
     if (!cOk) Serial.println("WARNING: WiFi offline — running headless");
 
+    Serial.println("Ready. Awaiting mission command (start_competition / start_test).");
     lastSampleMs = millis();
 }
 

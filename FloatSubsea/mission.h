@@ -3,20 +3,77 @@
 #include "sensor.h"
 
 // =================================================================================
-// mission.h — Calibration state machine and continuous hover correction.
+// mission.h — Competition and Test mode state machines.
 // =================================================================================
 
-extern bool calActive;    // true while calibration scan is running
-extern bool hoverActive;  // true after calibration completes
-extern long neutralSteps; // last step pos at which float was still at surface (-1 = unknown)
-extern long homeSteps;    // neutralSteps + backoff — session surface-hold position (-1 = unknown)
+enum class MissionMode {
+    NONE,         // idle, awaiting command
+    COMPETITION,  // two-profile competition run
+    TEST          // single-profile test dive
+};
 
-// Begin calibration scan. Moves to extended first, then slowly retracts.
-// Only call when float is in water at the surface.
-void startCalibration();
+enum class CompState {
+    IDLE,          // not running
+    DESCENDING,    // driving toward bottom target depth
+    HOLD_BOTTOM,   // 30 s continuous hold at 2.5 m
+    ASCENDING,     // driving toward surface target depth
+    HOLD_SURFACE,  // 30 s continuous hold at 0.40 m
+    COMPLETE,      // both profiles finished successfully
+    FAULT          // surface breach or other critical fault
+};
 
-// Call once per 1 Hz sensor tick. Drives calibration or hover depending on state.
+enum class TestState {
+    IDLE,
+    DESCENDING,
+    HOLDING,
+    ASCENDING,
+    COMPLETE
+};
+
+struct HoldResult {
+    bool attempted;   // true once this hold phase has started
+    bool passed;      // true once 30 s continuous in-range hold completed
+};
+
+// --- Lifecycle -------------------------------------------------------------------
+
+// Start a full 2-profile competition run. Float must be at the surface.
+void startCompetition();
+
+// Start a single test dive to targetDepthM, hold for holdDurationS seconds, ascend.
+void startTest(float targetDepthM, int holdDurationS);
+
+// Emergency stop — de-energizes motor, clears all mission state.
+void missionAbort();
+
+// Call once per 1 Hz sensor tick from the main loop.
 void missionUpdate(const SensorReading& r);
 
-// Stop calibration or hover immediately and de-energize motor.
-void missionAbort();
+// --- State accessors (read by comms.cpp) -----------------------------------------
+
+MissionMode getMissionMode();
+
+CompState   getCompState();
+TestState   getTestState();
+
+// Current competition profile (1 or 2). 0 if not in competition mode.
+int getCurrentProfile();
+
+// Seconds the float has been continuously within the current hold window.
+// Returns 0.0 when out of range or not in a hold state.
+float getHoldElapsedS();
+
+// True when depth is within the current hold window's valid range.
+bool isHoldInRange();
+
+// Pass/fail result for a specific hold.
+// profile: 1 or 2.  holdIdx: 0 = bottom hold, 1 = surface hold.
+HoldResult getHoldResult(int profile, int holdIdx);
+
+bool        isFaultActive();
+const char* getFaultReason();
+
+// String helpers used by comms.cpp for JSON fields
+const char* missionModeStr();
+const char* compStateStr();
+const char* testStateStr();

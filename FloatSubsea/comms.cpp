@@ -4,7 +4,7 @@
 #include "config.h"
 #include "comms.h"
 #include "stepper.h"
-#include "mission.h"   // for startCalibration, missionAbort, calActive, hoverActive, etc.
+#include "mission.h"
 
 // =================================================================================
 // comms.cpp — WiFi AP, TCP server, JSON send/receive, command dispatch.
@@ -49,15 +49,16 @@ void sendLine(const char* s) {
 
 void sendStatus(const char* msg) {
     StaticJsonDocument<320> doc;
-    doc["type"]          = "status";
-    doc["msg"]           = msg;
-    doc["pos_steps"]     = currentSteps;
-    doc["pos_pct"]       = posPercent();
-    doc["total_steps"]   = totalTravelSteps;
-    doc["cal_active"]    = calActive;
-    doc["hover_active"]  = hoverActive;
-    doc["neutral_steps"] = neutralSteps;
-    doc["home_steps"]    = homeSteps;
+    doc["type"]        = "status";
+    doc["msg"]         = msg;
+    doc["pos_steps"]   = currentSteps;
+    doc["pos_pct"]     = posPercent();
+    doc["total_steps"] = totalTravelSteps;
+    doc["mode"]        = missionModeStr();
+    doc["comp_state"]  = compStateStr();
+    doc["test_state"]  = testStateStr();
+    doc["profile"]     = getCurrentProfile();
+    doc["fault"]       = isFaultActive();
     char buf[320];
     serializeJson(doc, buf);
     sendLine(buf);
@@ -72,8 +73,7 @@ void sendTelemetry(const SensorReading& r) {
     doc["temp_c"]        = r.temp_c;
     doc["pos_steps"]     = currentSteps;
     doc["pos_pct"]       = posPercent();
-    doc["cal_active"]    = calActive;
-    doc["hover_active"]  = hoverActive;
+    doc["mode"]          = missionModeStr();
     char buf[256];
     serializeJson(doc, buf);
     sendLine(buf);
@@ -101,19 +101,29 @@ static void handleCommand(const String& line) {
         moveToPosition(0);
         sendStatus("retracted");
 
-    } else if (strcmp(cmd, "home") == 0) {
-        if (homeSteps < 0) sendStatus("no home set - run calibration first");
-        else { moveToPosition(homeSteps); sendStatus("at home"); }
-
     } else if (strcmp(cmd, "step") == 0) {
         long n = doc["steps"] | 0L;
         if      (n > 0) moveSteps( n, +1);
         else if (n < 0) moveSteps(-n, -1);
         sendStatus("stepped");
 
-    } else if (strcmp(cmd, "calibrate") == 0) {
-        if (calActive) sendStatus("calibration already running");
-        else startCalibration();
+    } else if (strcmp(cmd, "start_competition") == 0) {
+        if (getMissionMode() != MissionMode::NONE) {
+            sendStatus("mission already active — abort first");
+        } else {
+            startCompetition();
+            sendStatus("competition started");
+        }
+
+    } else if (strcmp(cmd, "start_test") == 0) {
+        if (getMissionMode() != MissionMode::NONE) {
+            sendStatus("mission already active — abort first");
+        } else {
+            float depth = doc["target_depth_m"] | TEST_DEFAULT_TARGET_M;
+            int   hold  = doc["hold_duration_s"] | TEST_DEFAULT_HOLD_S;
+            startTest(depth, hold);
+            sendStatus("test started");
+        }
 
     } else if (strcmp(cmd, "abort") == 0) {
         missionAbort();
