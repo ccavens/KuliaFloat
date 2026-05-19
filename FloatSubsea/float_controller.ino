@@ -26,10 +26,6 @@ void setup() {
     Serial.begin(115200);
     // No while(!Serial) — float boots headless without a USB host.
 
-    // Hardware watchdog: if loop() stalls longer than WATCHDOG_TIMEOUT_MS
-    // (crash, hang, library lockup) the MCU resets and reboots from setup().
-    mbed::Watchdog::get_instance().start(WATCHDOG_TIMEOUT_MS);
-
     // --- Module init ---
     stepperInit();
 
@@ -55,7 +51,7 @@ void setup() {
         totalTravelSteps = currentSteps;
         Serial.print("Total travel: ");
         Serial.print(totalTravelSteps);
-        Serial.println(" half-steps");
+        Serial.println(" steps");
     }
 
     bool cOk = commsInit();
@@ -63,6 +59,11 @@ void setup() {
 
     Serial.println("Ready. Awaiting mission command (start_competition / start_test).");
     lastSampleMs = millis();
+
+    // Start the hardware watchdog only after all blocking init (homing + WiFi) has
+    // completed. Starting it earlier risks firing during setup and causing an
+    // infinite reset loop before loop() ever runs.
+    mbed::Watchdog::get_instance().start(WATCHDOG_TIMEOUT_MS);
 }
 
 void loop() {

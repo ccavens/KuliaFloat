@@ -14,19 +14,7 @@ volatile bool          limitRetHit   = false;
 volatile unsigned long limitExtHitMs = 0;
 volatile unsigned long limitRetHitMs = 0;
 
-static int halfStepIndex = 0;
-
-// Half-step sequence (8 phases). If direction is reversed, swap IN3/IN4 wires on L298N.
-static const int HALF_STEP[8][4] = {
-    {1, 0, 0, 0},
-    {1, 0, 1, 0},
-    {0, 0, 1, 0},
-    {0, 1, 1, 0},
-    {0, 1, 0, 0},
-    {0, 1, 0, 1},
-    {0, 0, 0, 1},
-    {1, 0, 0, 1}
-};
+static bool driverEnabled = false;
 
 // --- ISRs --- (fire on RISING edge: NC switch opened or wire broken)
 void isrLimitExt() {
@@ -73,22 +61,27 @@ static void updateLimitFlags() {
 // --- Motor output ---
 
 void stepperOff() {
-    digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
-    digitalWrite(IN3, LOW); digitalWrite(IN4, LOW);
+    if (ENABLE_PIN >= 0) digitalWrite(ENABLE_PIN, HIGH);  // nENBL HIGH = disabled
+    driverEnabled = false;
 }
 
-static void writeStepPins() {
-    digitalWrite(IN1, HALF_STEP[halfStepIndex][0]);
-    digitalWrite(IN2, HALF_STEP[halfStepIndex][1]);
-    digitalWrite(IN3, HALF_STEP[halfStepIndex][2]);
-    digitalWrite(IN4, HALF_STEP[halfStepIndex][3]);
+static void stepperOn() {
+    if (!driverEnabled && ENABLE_PIN >= 0) {
+        digitalWrite(ENABLE_PIN, LOW);  // nENBL LOW = enabled
+        delayMicroseconds(10);          // DRV8825 charge-pump settle before first STEP
+        driverEnabled = true;
+    }
 }
 
 bool stepOnce(int direction) {
     if (direction > 0 && limitExtTriggered()) { stepperOff(); return false; }
     if (direction < 0 && limitRetTriggered()) { stepperOff(); return false; }
-    halfStepIndex = (halfStepIndex + (direction > 0 ? 1 : 7)) % 8;
-    writeStepPins();
+    stepperOn();
+    digitalWrite(DIR_PIN, direction > 0 ? HIGH : LOW);
+    delayMicroseconds(2);  // DIR setup time before STEP pulse
+    digitalWrite(STEP_PIN, HIGH);
+    delayMicroseconds(5);  // STEP pulse width — 5 µs gives margin over DRV8825's 1.9 µs minimum
+    digitalWrite(STEP_PIN, LOW);
     delayMicroseconds(STEP_DELAY_US);
     currentSteps += direction;
     updateLimitFlags();
@@ -120,9 +113,18 @@ float posPercent() {
 // --- Init ---
 
 void stepperInit() {
-    pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
-    pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+    pinMode(STEP_PIN, OUTPUT);
+    pinMode(DIR_PIN,  OUTPUT);
+    if (ENABLE_PIN >= 0) pinMode(ENABLE_PIN, OUTPUT);
+    digitalWrite(STEP_PIN, LOW);
+    digitalWrite(DIR_PIN,  LOW);
     stepperOff();
+
+    // Optional software-controlled microstepping. If M_PIN is -1, the pin is
+    // hardware-configured (jumper or pull-down) and left alone.
+    if (M0_PIN >= 0) { pinMode(M0_PIN, OUTPUT); digitalWrite(M0_PIN, MICROSTEP_M0); }
+    if (M1_PIN >= 0) { pinMode(M1_PIN, OUTPUT); digitalWrite(M1_PIN, MICROSTEP_M1); }
+    if (M2_PIN >= 0) { pinMode(M2_PIN, OUTPUT); digitalWrite(M2_PIN, MICROSTEP_M2); }
 
     if (LIMIT_RETRACTED >= 0) {
         pinMode(LIMIT_RETRACTED, INPUT_PULLUP);

@@ -4,27 +4,49 @@
 // config.h —  All tunable constants in one place. Edit here before deployment.
 // =================================================================================
 
-// --- Stepper pins (L298N inputs; ENA/ENB jumpered HIGH) --------------------------
-const int IN1 = 2;
-const int IN2 = 3;
-const int IN3 = 4;
-const int IN4 = 5;
+// --- Stepper pins (DRV8825 driving NEMA 17, 200 steps/rev, 8 mm lead screw) ------
+// STEP: pulse HIGH to advance one step. DIR: HIGH = extend, LOW = retract.
+// ENABLE (nENBL, active-LOW): HIGH de-energizes coils between moves to prevent heating.
+//   Set to -1 if nENBL is not wired (motor stays energized — will overheat in water).
+// nSLEEP + nRESET on the DRV8825 must be held HIGH. On most breakout boards these
+//   are tied together — connect the pair to 3.3 V or bridge them with a jumper.
+const int STEP_PIN   = 2;
+const int DIR_PIN    = 3;
+const int ENABLE_PIN = 4;
+
+// DRV8825 microstepping mode pins (M0, M1, M2).
+// Set to -1 if the pins are hardware-configured via jumpers (leave floating = full step).
+// If wired to the Arduino, set the pin numbers and the MICROSTEP_Mx levels below.
+//
+// NEMA 17 (200 steps/rev) + 8 mm lead screw → steps per mm by mode:
+//   Full step  M0=0 M1=0 M2=0 :  200 / 8 =  25 steps/mm   (fastest travel)
+//   Half step  M0=1 M1=0 M2=0 :  400 / 8 =  50 steps/mm
+//   1/4 step   M0=0 M1=1 M2=0 :  800 / 8 = 100 steps/mm
+//   1/8 step   M0=1 M1=1 M2=0 : 1600 / 8 = 200 steps/mm   (smooth, recommended)
+//   1/16 step  M0=0 M1=0 M2=1 : 3200 / 8 = 400 steps/mm
+//   1/32 step  M0=1 M1=0 M2=1 : 6400 / 8 = 800 steps/mm
+//
+// NOTE: if you change microstepping mode, rescale DEPTH_CTRL_GAIN by the same factor
+// (e.g. switching from full step to 1/8 step → multiply DEPTH_CTRL_GAIN by 8).
+const int M0_PIN = -1;
+const int M1_PIN = -1;
+const int M2_PIN = -1;
+const int MICROSTEP_M0 = LOW;   // LOW+LOW+LOW = full step
+const int MICROSTEP_M1 = LOW;
+const int MICROSTEP_M2 = LOW;
 
 // Set to -1 if limit switches are not installed
 const int LIMIT_RETRACTED = 6;
 const int LIMIT_EXTENDED  = 7;
 
-// Inter-step delay. Increase if motor stalls; decrease for faster moves.
-// At 1500 µs/half-step, 2000 half-steps ≈ 3 s full travel.
-const unsigned int STEP_DELAY_US = 1500;
+// Limit switch debounce (ms): flag clears only after pin returns LOW for this long.
+const unsigned int DEBOUNCE_MS = 10;
 
-// Full plunger travel in half-steps. To recalibrate for your lead screw:
-//   measure plunger travel (mm) ÷ lead screw pitch (mm/rev)
-//   × 200 full-steps/rev × 2 (half-step factor)
-//   e.g. 50 mm / 2 mm/rev × 400 = 10 000 half-steps
-// If motion direction is reversed: swap IN3↔IN4 wires on L298N, or flip
-// the direction signs in moveToExtended/moveToRetracted in stepper.cpp.
-const long FULL_TRAVEL_STEPS = 2000;
+// Inter-step delay (µs). Increase if the motor stalls; decrease for faster travel.
+// NEMA 17 (59 Ncm, 2 A) at 12 V via DRV8825 is reliable down to ~300 µs full-step.
+// At full step + 1500 µs: 25 steps/mm × 1500 µs ≈ 15 mm/s syringe travel.
+// Total travel time depends on syringe stroke — measure after homing to tune.
+const unsigned int STEP_DELAY_US = 1500;
 
 // --- Sensor ----------------------------------------------------------------------
 // 997.0 = fresh water; change to 1029.0 for seawater

@@ -263,6 +263,7 @@ void startTest(float targetDepthM, int holdDurationS) {
     faultActive  = false;
     faultReason  = "";
     descentBegun = false;
+    compState    = CompState::IDLE;  // reset so surface-breach guard isn't skipped after a competition fault
 
     testTargetM  = targetDepthM;
     testHoldS    = holdDurationS;
@@ -282,6 +283,11 @@ void missionAbort() {
 
 void missionUpdate(const SensorReading& r) {
     if (mode == MissionMode::NONE) return;
+
+    // If the sensor is offline, readSensor() returns depth=0 which would
+    // immediately trigger a false SURFACE_BREACH. Bail out — the motor holds
+    // its last position until the next valid reading.
+    if (!sensorOk) return;
 
     // Surface breach check — only after descent has begun
     if (descentBegun && compState != CompState::FAULT) {
