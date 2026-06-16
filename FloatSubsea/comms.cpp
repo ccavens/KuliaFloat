@@ -5,6 +5,7 @@
 #include "comms.h"
 #include "stepper.h"
 #include "mission.h"
+#include "logger.h"
 
 // =================================================================================
 // comms.cpp — WiFi AP, TCP server, JSON send/receive, command dispatch.
@@ -67,6 +68,7 @@ void sendStatus(const char* msg) {
 void sendTelemetry(const SensorReading& r) {
     StaticJsonDocument<256> doc;
     doc["type"]          = "telemetry";
+    doc["company"]       = COMPANY_NUM;
     doc["t_ms"]          = millis();
     doc["depth_m"]       = r.depth_m;
     doc["pressure_mbar"] = r.pressure_mbar;
@@ -103,6 +105,10 @@ static void handleCommand(const String& line) {
 
     } else if (strcmp(cmd, "step") == 0) {
         long n = doc["steps"] | 0L;
+        // Same failure mode MAX_TRAVEL_STEPS guards against in driveToLimit: a
+        // typo'd count with a failed limit switch would grind the hard stop for
+        // minutes (and a full-stroke move already covers the real travel).
+        n = constrain(n, -MAX_TRAVEL_STEPS, MAX_TRAVEL_STEPS);
         if      (n > 0) moveSteps( n, +1);
         else if (n < 0) moveSteps(-n, -1);
         sendStatus("stepped");
@@ -121,6 +127,9 @@ static void handleCommand(const String& line) {
         } else {
             float depth = doc["target_depth_m"] | TEST_DEFAULT_TARGET_M;
             int   hold  = doc["hold_duration_s"] | TEST_DEFAULT_HOLD_S;
+            // Clamp so a typo'd target can't drive the float to the pool floor.
+            depth = constrain(depth, TEST_MIN_DEPTH_M, TEST_MAX_DEPTH_M);
+            hold  = constrain(hold, 0, TEST_MAX_HOLD_S);
             startTest(depth, hold);
             sendStatus("test started");
         }
@@ -128,6 +137,10 @@ static void handleCommand(const String& line) {
     } else if (strcmp(cmd, "abort") == 0) {
         missionAbort();
         sendStatus("aborted");
+
+    } else if (strcmp(cmd, "get_log") == 0) {
+        // Dump the buffered mission profile topside (call after surfacing).
+        logDump();
 
     } else {
         sendStatus("unknown cmd");
@@ -139,14 +152,24 @@ static void handleCommand(const String& line) {
 void commsLoop() {
     if (!wifiOk) return;
 
-    if (!client || !client.connected()) {
-        WiFiClient candidate = server.available();
-        if (candidate) {
-            client = candidate;
-            inbuf  = "";
-            Serial.println("Client connected");
-            sendStatus("connected");
-        }
+    // Always check for a new client. A stale half-open connection can keep
+    // client.connected() == true long after the laptop dropped, which would block
+    // the reconnect we need for the post-surfacing log dump. Let a new client
+    // replace the old one unconditionally.
+    WiFiClient candidate = server.accept();  // available() is a deprecated alias of accept() on this core
+    if (candidate) {
+        if (client && client.connected()) client.stop();
+        client = candidate;
+        // Cap per-write stalls. Submerging makes the laptop's connection half-open
+        // (no FIN/RST through water), and the core's default 1.5 s socket timeout
+        // × 2 writes per line stacks ~6-9 s of stall per telemetry tick once the
+        // TCP send buffer fills — throttling the 1 Hz control loop and eating most
+        // of the 10 s watchdog budget. 100 ms only limits waiting on a full buffer;
+        // healthy-link writes are buffered by lwIP without blocking.
+        client.setSocketTimeout(100);
+        inbuf  = "";
+        Serial.println("Client connected");
+        sendStatus("connected");
     }
 
     while (client && client.available()) {

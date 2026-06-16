@@ -10,7 +10,8 @@
 //   Motor fault   → limit switches de-energize coils; other modules unaffected
 //
 // Target: Arduino Portenta H7 (Arduino Mbed OS Portenta Boards core)
-// Libraries: ArduinoJson (Benoit Blanchon), MS5837 (Blue Robotics)
+// Libraries: ArduinoJson (Benoit Blanchon). MS5837 (Blue Robotics) is vendored
+//   into this sketch — see sensor.cpp for why the 1.1.1 release can't be used.
 
 #include <Arduino.h>
 #include <mbed.h>        // hardware watchdog (Mbed OS built-in)
@@ -19,6 +20,7 @@
 #include "sensor.h"
 #include "comms.h"
 #include "mission.h"
+#include "logger.h"
 
 static unsigned long lastSampleMs = 0;
 
@@ -45,7 +47,7 @@ void setup() {
     } else {
         Serial.println("Homing: seeking retracted limit...");
         driveToLimit(-1);
-        currentSteps = 0;
+        stepperSetZero();   // define the retracted limit as position 0 (zeros the Tic)
         Serial.println("Homing: seeking extended limit...");
         driveToLimit(+1);
         totalTravelSteps = currentSteps;
@@ -78,6 +80,9 @@ void loop() {
         lastSampleMs = now;
         SensorReading r = readSensor();
         sendTelemetry(r);
+        // Buffer the sample whenever a mission is active so the depth/pressure
+        // profile survives the dive (WiFi is dead underwater) for a later get_log.
+        if (getMissionMode() != MissionMode::NONE) logSample(r);
         missionUpdate(r);
     }
 }
