@@ -1,6 +1,9 @@
 #include <Arduino.h>
 #include <Wire.h>
-#include <MS5837.h>
+// MS5837.h/.cpp are vendored into this sketch (BlueRobotics upstream master):
+// the library-manager 1.1.1 release declares members named D1/D2, which collide
+// with the Portenta core's D1/D2 pin macros and fail to compile on this board.
+#include "MS5837.h"
 #include "config.h"
 #include "sensor.h"
 

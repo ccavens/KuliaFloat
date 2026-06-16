@@ -13,7 +13,6 @@ Connect your Mac to the "HPA_Float" WiFi network, then hit Connect.
 Default float IP is 192.168.4.1 (standard Arduino WiFi AP gateway).
 """
 
-import os
 import tkinter as tk
 from tkinter import ttk, scrolledtext, filedialog, messagebox
 import socket
@@ -23,7 +22,6 @@ import json
 import time
 import csv
 from datetime import datetime
-from urllib import error, request
 
 try:
     import matplotlib
@@ -43,8 +41,6 @@ POLL_INTERVAL_MS   = 50              # Tk queue poll rate (ms) — 20 Hz is plen
 PLOT_MAX_POINTS    = 600             # cap on live chart history
 
 COMP_HOLD_DURATION_S = 30            # must match firmware COMP_HOLD_DURATION_S
-ANTHROPIC_API_URL   = "https://api.anthropic.com/v1/complete"
-ANTHROPIC_MODEL     = "claude-3.5"
 
 
 # ── TCP client (background thread) ──────────────────────────────────────────
@@ -148,6 +144,9 @@ class TopsideApp(tk.Tk):
         # Competition packet log (all comp_packet dicts from current run)
         self._comp_packets: list[dict] = []
 
+        # Recovered onboard log (log dicts from a get_log dump)
+        self._log_samples: list[dict] = []
+
         self._build_ui()
         self._poll_queue()
 
@@ -202,9 +201,6 @@ class TopsideApp(tk.Tk):
 
         self._build_competition_tab(comp_tab)
         self._build_test_tab(test_tab)
-        ai_tab = ttk.Frame(self._notebook)
-        self._notebook.add(ai_tab, text="  Claude Assistant  ")
-        self._build_ai_tab(ai_tab)
 
     def _build_telemetry(self, parent):
         frame = ttk.LabelFrame(parent, text="Live Telemetry", padding=8)
@@ -328,9 +324,19 @@ class TopsideApp(tk.Tk):
         ttk.Button(status_frame, text="■  Abort",
                    command=lambda: self._send({"cmd": "abort"})).pack(fill="x")
 
+        # Recovered onboard log (the float buffers the dive profile and dumps it
+        # after surfacing — WiFi is dead underwater, so this is the real data).
+        ttk.Button(status_frame, text="⬇  Get Log  (after surfacing)",
+                   command=self._get_log).pack(fill="x", pady=(12, 0))
+        self._log_status_var = tk.StringVar(value="")
+        ttk.Label(status_frame, textvariable=self._log_status_var,
+                  foreground="gray").pack(anchor="w")
+
         # Save CSV
         ttk.Button(status_frame, text="💾  Save Packet Log CSV",
                    command=self._save_comp_csv).pack(fill="x", pady=(12, 0))
+        ttk.Button(status_frame, text="💾  Save Recovered Log CSV",
+                   command=self._save_log_csv).pack(fill="x", pady=(4, 0))
 
         # Chart (right of status)
         chart_frame = ttk.LabelFrame(top, text="Live Depth", padding=4)
@@ -401,108 +407,6 @@ class TopsideApp(tk.Tk):
                   text="Live depth chart is shared with Competition Mode tab.",
                   foreground="gray").pack(pady=4)
 
-    def _build_ai_tab(self, parent):
-        self._claude_api_key = os.getenv("ANTHROPIC_API_KEY", "")
-
-        frame = ttk.LabelFrame(parent, text="Claude Assistant", padding=12)
-        frame.pack(fill="both", expand=True, padx=12, pady=12)
-
-        prompt_label = ttk.Label(frame, text="Prompt:", anchor="w")
-        prompt_label.pack(fill="x")
-
-        self._claude_prompt = scrolledtext.ScrolledText(frame, height=6, wrap="word", font=("Courier", 10))
-        self._claude_prompt.pack(fill="both", expand=False, pady=(4, 8))
-        self._claude_prompt.insert("1.0", "Summarize the current float status and suggest any next action." )
-
-        btn_frame = ttk.Frame(frame)
-        btn_frame.pack(fill="x", pady=(0, 8))
-
-        self._claude_btn = ttk.Button(btn_frame, text="Ask Claude", command=self._ask_claude)
-        self._claude_btn.pack(side="left")
-        ttk.Button(btn_frame, text="Clear", command=lambda: self._claude_result.delete("1.0", "end")).pack(side="left", padx=(8, 0))
-
-        self._claude_status_var = tk.StringVar(value="API key not configured." if not self._claude_api_key else "Ready")
-        status = ttk.Label(btn_frame, textvariable=self._claude_status_var, foreground="gray")
-        status.pack(side="left", padx=(12, 0))
-
-        if not self._claude_api_key:
-            self._claude_btn.config(state="disabled")
-            ttk.Label(frame,
-                      text="Set ANTHROPIC_API_KEY in your environment to enable Claude access.",
-                      foreground="gray").pack(fill="x", pady=(2, 0))
-
-        ttk.Label(frame, text="Response:", anchor="w").pack(fill="x", pady=(8, 0))
-        self._claude_result = scrolledtext.ScrolledText(frame, height=10, wrap="word", font=("Courier", 10))
-        self._claude_result.pack(fill="both", expand=True)
-
-    def _ask_claude(self):
-        if not self._claude_api_key:
-            messagebox.showerror("Claude Disabled", "Please configure ANTHROPIC_API_KEY in your environment.")
-            return
-
-        prompt = self._claude_prompt.get("1.0", "end").strip()
-        if not prompt:
-            messagebox.showwarning("Empty Prompt", "Please enter a prompt for Claude.")
-            return
-
-        self._claude_status_var.set("Sending request…")
-        self._claude_btn.config(state="disabled")
-        self._claude_result.delete("1.0", "end")
-
-        thread = threading.Thread(target=self._claude_request_thread, args=(prompt,), daemon=True)
-        thread.start()
-
-    def _claude_request_thread(self, prompt: str):
-        try:
-            context = self._claude_context()
-            payload = {
-                "model": ANTHROPIC_MODEL,
-                "prompt": f"Human: {context}\n\nHuman: {prompt}\n\nAssistant:",
-                "max_tokens_to_sample": 1000,
-                "temperature": 0.2,
-            }
-            data = json.dumps(payload).encode("utf-8")
-            req = request.Request(
-                ANTHROPIC_API_URL,
-                data=data,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-API-Key": self._claude_api_key,
-                },
-                method="POST",
-            )
-            with request.urlopen(req, timeout=30) as resp:
-                body = resp.read().decode("utf-8")
-            result = json.loads(body)
-            completion = result.get("completion", "(no response)")
-            self.after(0, lambda: self._claude_complete(completion))
-        except error.HTTPError as exc:
-            message = exc.read().decode("utf-8", errors="replace")
-            self.after(0, lambda: self._claude_complete(f"HTTP {exc.code}: {message}"))
-        except Exception as exc:
-            self.after(0, lambda: self._claude_complete(f"Request failed: {exc}"))
-
-    def _claude_context(self) -> str:
-        telemetry = [
-            f"Depth: {self._telem['depth_m'].get()}",
-            f"Pressure: {self._telem['pressure_mbar'].get()}",
-            f"Temp: {self._telem['temp_c'].get()}",
-            f"Position: {self._telem['pos_steps'].get()}",
-        ]
-        return (
-            "Current float status:\n"
-            + "\n".join(telemetry)
-            + "\n"
-            + f"Competition state: {self._comp_state_var.get()}\n"
-            + f"Hold status: {self._comp_hold_var.get()}"
-        )
-
-    def _claude_complete(self, text: str):
-        self._claude_result.insert("end", text)
-        self._claude_status_var.set("Ready")
-        self._claude_btn.config(state="normal")
-        self._log_line("Claude response received", tag="info")
-
     def _build_chart(self, parent):
         if not HAS_MPL:
             ttk.Label(parent,
@@ -522,6 +426,8 @@ class TopsideApp(tk.Tk):
         self._canvas.get_tk_widget().pack(fill="both", expand=True)
 
         self._live_line, = self._ax.plot([], [], "b-", linewidth=1.5, label="Live")
+        self._recovered_line, = self._ax.plot([], [], "r.-", linewidth=1.2,
+                                              markersize=3, label="Recovered")
         self._ax.legend(loc="upper right", fontsize=8)
 
     # ── Connection ────────────────────────────────────────────────────────────
@@ -621,10 +527,17 @@ class TopsideApp(tk.Tk):
     def _poll_queue(self):
         try:
             while True:
-                self._handle(self._rx_queue.get_nowait())
+                msg = self._rx_queue.get_nowait()
+                try:
+                    self._handle(msg)
+                except Exception as exc:
+                    # One bad packet (e.g. a wrong-typed field) must not kill the
+                    # poll loop — that would freeze the UI for the rest of the run.
+                    self._log_line(f"⚠  Handler error: {exc!r}", tag="err")
         except queue.Empty:
             pass
-        self.after(POLL_INTERVAL_MS, self._poll_queue)
+        finally:
+            self.after(POLL_INTERVAL_MS, self._poll_queue)
 
     def _handle(self, msg: dict):
         # Internal system events from FloatClient thread
@@ -678,6 +591,12 @@ class TopsideApp(tk.Tk):
 
         elif t == "fault":
             self._handle_fault(msg)
+
+        elif t == "log":
+            self._handle_log_sample(msg)
+
+        elif t == "log_done":
+            self._handle_log_done(msg)
 
         else:
             # Log anything unrecognised verbatim
@@ -760,6 +679,43 @@ class TopsideApp(tk.Tk):
         # Re-enable after brief delay so operator can start fresh
         self.after(3000, lambda: self._btn_start_comp.config(state="normal"))
 
+    # ── Recovered onboard log (get_log dump) ──────────────────────────────────
+
+    def _get_log(self):
+        self._log_samples.clear()
+        self._log_status_var.set("Requesting log…")
+        if hasattr(self, "_recovered_line"):
+            self._recovered_line.set_data([], [])
+            self._canvas.draw_idle()
+        self._send({"cmd": "get_log"})
+
+    def _handle_log_sample(self, msg: dict):
+        self._log_samples.append(msg)
+        self._log_status_var.set(f"Receiving log… {len(self._log_samples)} samples")
+
+    def _handle_log_done(self, msg: dict):
+        count = msg.get("count", len(self._log_samples))
+        self._log_status_var.set(
+            f"Log received: {len(self._log_samples)} / {count} samples")
+        self._log_line(f"⬇  Recovered log: {len(self._log_samples)} samples", tag="info")
+        self._draw_recovered()
+        if self._log_samples:
+            messagebox.showinfo(
+                "Log Received",
+                f"Recovered {len(self._log_samples)} samples.\n"
+                "Use 'Save Recovered Log CSV' to export the depth/pressure profile."
+            )
+
+    def _draw_recovered(self):
+        if not HAS_MPL or not hasattr(self, "_recovered_line") or not self._log_samples:
+            return
+        xs = [s.get("t_ms", 0) / 1000.0 for s in self._log_samples]
+        ys = [s.get("depth_m", 0.0) for s in self._log_samples]
+        self._recovered_line.set_data(xs, ys)
+        self._ax.relim()
+        self._ax.autoscale_view()
+        self._canvas.draw_idle()
+
     # ── Chart ─────────────────────────────────────────────────────────────────
 
     def _redraw_chart(self):
@@ -813,6 +769,34 @@ class TopsideApp(tk.Tk):
                 writer.writeheader()
                 writer.writerows(self._comp_packets)
             self._log_line(f"💾  Saved {len(self._comp_packets)} packets → {path}", tag="info")
+        except Exception as exc:
+            messagebox.showerror("Save Failed", str(exc))
+
+    def _save_log_csv(self):
+        if not self._log_samples:
+            messagebox.showinfo(
+                "No Data",
+                "No recovered log to save yet. Use 'Get Log' after the float surfaces."
+            )
+            return
+
+        default_name = f"float_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            initialfile=default_name,
+            title="Save Recovered Log"
+        )
+        if not path:
+            return
+
+        try:
+            fieldnames = ["company", "idx", "t_ms", "depth_m", "pressure_mbar"]
+            with open(path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(self._log_samples)
+            self._log_line(f"💾  Saved {len(self._log_samples)} log samples → {path}", tag="info")
         except Exception as exc:
             messagebox.showerror("Save Failed", str(exc))
 

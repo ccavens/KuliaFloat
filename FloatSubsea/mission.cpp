@@ -4,6 +4,7 @@
 #include "mission.h"
 #include "stepper.h"
 #include "comms.h"
+#include "logger.h"
 
 // =================================================================================
 // mission.cpp — Competition and Test mode state machines.
@@ -27,7 +28,13 @@ static CompState   compState = CompState::IDLE;
 static TestState   testState = TestState::IDLE;
 
 static int  profileNum    = 0;     // 1 or 2 during competition
-static bool descentBegun  = false; // guards surface-breach check
+static bool breachArmed   = false; // surface-breach check arms only after the float
+                                   // first descends past BREACH_ARM_DEPTH_M
+
+// Sensor plausibility tracking (mid-mission failure detection)
+static float lastGoodDepth   = 0.0f;
+static bool  haveLastGood    = false;
+static int   consecutiveBad  = 0;
 
 // Hold timer — tracks continuous in-range time for the active hold phase
 static bool          holdInRange  = false;
@@ -186,7 +193,7 @@ static void updateCompetition(const SensorReading& r) {
                 } else {
                     transitionComp(CompState::COMPLETE);
                     mode = MissionMode::NONE;
-                    stepperOff();
+                    driveToLimit(+1);  // full extend → positively buoyant → surface
                     sendStatus("competition complete");
                 }
             }
@@ -217,6 +224,7 @@ static void updateTest(const SensorReading& r) {
         }
 
         case TestState::HOLDING: {
+            applyDepthControl(testTargetM - r.depth_m);  // hold depth like competition mode
             float elapsed = (millis() - testHoldStartMs) / 1000.0f;
             if (elapsed >= (float)testHoldS) {
                 testState = TestState::ASCENDING;
@@ -229,7 +237,7 @@ static void updateTest(const SensorReading& r) {
             if (fabsf(error) <= DEPTH_ARRIVAL_THRESHOLD_M) {
                 testState = TestState::COMPLETE;
                 mode      = MissionMode::NONE;
-                stepperOff();
+                driveToLimit(+1);  // full extend → surface for the log dump
                 sendStatus("test complete");
             } else {
                 applyDepthControl(error);
@@ -249,62 +257,90 @@ static void updateTest(const SensorReading& r) {
 void startCompetition() {
     // Clear all prior state
     memset(holdResults, 0, sizeof(holdResults));
-    faultActive  = false;
-    faultReason  = "";
-    descentBegun = false;
+    faultActive    = false;
+    faultReason    = "";
+    breachArmed    = false;   // arms once the float descends past BREACH_ARM_DEPTH_M
+    haveLastGood   = false;
+    consecutiveBad = 0;
+    logClear();               // fresh sample buffer for this run
 
     mode       = MissionMode::COMPETITION;
     profileNum = 1;
     transitionComp(CompState::DESCENDING);
-    descentBegun = true;
 }
 
 void startTest(float targetDepthM, int holdDurationS) {
-    faultActive  = false;
-    faultReason  = "";
-    descentBegun = false;
-    compState    = CompState::IDLE;  // reset so surface-breach guard isn't skipped after a competition fault
+    faultActive    = false;
+    faultReason    = "";
+    breachArmed    = false;          // arms once past BREACH_ARM_DEPTH_M
+    haveLastGood   = false;
+    consecutiveBad = 0;
+    compState      = CompState::IDLE; // reset so surface-breach guard isn't skipped after a competition fault
+    logClear();
 
     testTargetM  = targetDepthM;
     testHoldS    = holdDurationS;
     mode         = MissionMode::TEST;
     testState    = TestState::DESCENDING;
-    descentBegun = true;
 }
 
 void missionAbort() {
     mode      = MissionMode::NONE;
     compState = CompState::IDLE;
     testState = TestState::IDLE;
-    descentBegun = false;
+    breachArmed = false;
     resetHoldTimer();
-    stepperOff();
+    driveToLimit(+1);  // surface on abort so the float isn't left submerged (calls stepperOff)
+}
+
+// Common terminal-fault path: report, halt the mission, and surface. Shared by the
+// surface-breach and sensor-failure checks. driveToLimit(+1) drives to maximum
+// buoyancy (and calls stepperOff) so the float comes up rather than sitting
+// submerged where WiFi can't reach for the log dump.
+static void triggerFault(const SensorReading& r, const char* reason) {
+    faultActive = true;
+    faultReason = reason;
+    sendFaultPacket(r);   // best-effort; dropped while submerged, seen after surfacing
+    if (mode == MissionMode::COMPETITION) {
+        transitionComp(CompState::FAULT);
+    } else {
+        testState = TestState::IDLE;
+    }
+    mode = MissionMode::NONE;
+    driveToLimit(+1);
 }
 
 void missionUpdate(const SensorReading& r) {
     if (mode == MissionMode::NONE) return;
 
-    // If the sensor is offline, readSensor() returns depth=0 which would
-    // immediately trigger a false SURFACE_BREACH. Bail out — the motor holds
-    // its last position until the next valid reading.
+    // Sensor offline at boot — readSensor() returns zeros which would look like a
+    // breach. Bail; the motor holds its last position until a valid reading.
     if (!sensorOk) return;
 
-    // Surface breach check — only after descent has begun
-    if (descentBegun && compState != CompState::FAULT) {
-        float checkDepth = r.depth_m + SENSOR_OFFSET_BOTTOM_M;
-        if (checkDepth <= SURFACE_BREACH_THRESHOLD_M) {
-            faultActive = true;
-            faultReason = "SURFACE_BREACH";
-            stepperOff();
-            sendFaultPacket(r);
-            if (mode == MissionMode::COMPETITION) {
-                transitionComp(CompState::FAULT);
-            } else {
-                testState = TestState::IDLE;
-            }
-            mode = MissionMode::NONE;
-            return;
-        }
+    // --- Sensor plausibility (mid-mission failure detection) ---
+    // The MS5837 library does not flag a runtime I2C failure, so a dead sensor keeps
+    // returning frozen/garbage values. Reject implausible readings; after several in
+    // a row, declare SENSOR_FAULT and surface rather than "correcting" on bad data.
+    bool implausible =
+        (r.depth_m < SENSOR_MIN_DEPTH_M) ||
+        (r.depth_m > SENSOR_MAX_DEPTH_M) ||
+        (haveLastGood && fabsf(r.depth_m - lastGoodDepth) > SENSOR_MAX_DELTA_M);
+
+    if (implausible) {
+        if (++consecutiveBad >= SENSOR_FAULT_TICKS) triggerFault(r, "SENSOR_FAULT");
+        return;  // never act on an implausible reading
+    }
+    consecutiveBad = 0;
+    lastGoodDepth  = r.depth_m;
+    haveLastGood   = true;
+
+    // --- Surface-breach check (arms only after the float is genuinely underway) ---
+    float checkDepth = r.depth_m + SENSOR_OFFSET_BOTTOM_M;
+    if (!breachArmed && checkDepth > BREACH_ARM_DEPTH_M) breachArmed = true;
+    if (breachArmed && compState != CompState::FAULT &&
+        checkDepth <= SURFACE_BREACH_THRESHOLD_M) {
+        triggerFault(r, "SURFACE_BREACH");
+        return;
     }
 
     if (mode == MissionMode::COMPETITION) updateCompetition(r);
