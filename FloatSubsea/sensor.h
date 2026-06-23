@@ -18,3 +18,11 @@ extern bool sensorOk;
 bool sensorInit();
 
 SensorReading readSensor();
+
+// Re-tare the depth reference to the current (in-air) absolute pressure. The MS5837
+// converts pressure→depth by subtracting a fixed atmospheric reference; the library
+// default (101300 Pa) is wrong by the local weather/altitude offset, which biases every
+// depth reading. Call ONCE in air at boot (and via the topside "tare" command on the
+// dock) to zero that bias. NEVER call while submerged — it would fold the water column
+// into the reference and make every depth read ~0. Returns the new reference (Pa).
+float sensorTare();

@@ -132,6 +132,20 @@ static void sendFaultPacket(const SensorReading& r) {
     sendLine(buf);
 }
 
+// Push the current test-mode state to the topside. Test mode (unlike competition) has no
+// per-transition packet otherwise, so the topside Test tab would never see HOLDING/
+// ASCENDING/COMPLETE. Sent on every testState change.
+static void sendTestStatus() {
+    StaticJsonDocument<192> doc;
+    doc["type"]     = "test_status";
+    doc["state"]    = testStateStr();
+    doc["target_m"] = testTargetM;
+    doc["hold_s"]   = testHoldS;
+    char buf[192];
+    serializeJson(doc, buf);
+    sendLine(buf);
+}
+
 // --- Competition state machine ---------------------------------------------------
 
 static void transitionComp(CompState next) {
@@ -217,6 +231,7 @@ static void updateTest(const SensorReading& r) {
             if (fabsf(error) <= DEPTH_ARRIVAL_THRESHOLD_M) {
                 testState    = TestState::HOLDING;
                 testHoldStartMs = millis();
+                sendTestStatus();
             } else {
                 applyDepthControl(error);
             }
@@ -228,6 +243,7 @@ static void updateTest(const SensorReading& r) {
             float elapsed = (millis() - testHoldStartMs) / 1000.0f;
             if (elapsed >= (float)testHoldS) {
                 testState = TestState::ASCENDING;
+                sendTestStatus();
             }
             break;
         }
@@ -236,6 +252,7 @@ static void updateTest(const SensorReading& r) {
             float error = TEST_SURFACE_TARGET_M - r.depth_m;
             if (fabsf(error) <= DEPTH_ARRIVAL_THRESHOLD_M) {
                 testState = TestState::COMPLETE;
+                sendTestStatus();  // report COMPLETE before the long blocking surface move
                 mode      = MissionMode::NONE;
                 driveToLimit(+1);  // full extend → surface for the log dump
                 sendStatus("test complete");
@@ -282,6 +299,7 @@ void startTest(float targetDepthM, int holdDurationS) {
     testHoldS    = holdDurationS;
     mode         = MissionMode::TEST;
     testState    = TestState::DESCENDING;
+    sendTestStatus();
 }
 
 void missionAbort() {
@@ -290,6 +308,7 @@ void missionAbort() {
     testState = TestState::IDLE;
     breachArmed = false;
     resetHoldTimer();
+    sendTestStatus();  // reflect the reset on the topside Test tab (no-op visual if comp)
     driveToLimit(+1);  // surface on abort so the float isn't left submerged (calls stepperOff)
 }
 
@@ -305,6 +324,7 @@ static void triggerFault(const SensorReading& r, const char* reason) {
         transitionComp(CompState::FAULT);
     } else {
         testState = TestState::IDLE;
+        sendTestStatus();   // surface the fault on the Test tab (no TestState::FAULT exists)
     }
     mode = MissionMode::NONE;
     driveToLimit(+1);
@@ -352,7 +372,7 @@ void missionUpdate(const SensorReading& r) {
 MissionMode getMissionMode()     { return mode; }
 CompState   getCompState()       { return compState; }
 TestState   getTestState()       { return testState; }
-int         getCurrentProfile()  { return profileNum; }
+int         getCurrentProfile()  { return (mode == MissionMode::COMPETITION) ? profileNum : 0; }
 float       getHoldElapsedS()    { return holdInRange ? (millis() - holdEnterMs) / 1000.0f : 0.0f; }
 bool        isHoldInRange()      { return holdInRange; }
 bool        isFaultActive()      { return faultActive; }

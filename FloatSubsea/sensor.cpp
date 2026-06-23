@@ -11,12 +11,21 @@
 // sensor.cpp — Blue Robotics Bar02 (MS5837-02BA) depth/pressure/temperature.
 // =================================================================================
 
+// Bar02 on its own I2C bus (I2C2): SDA PH_12 (header pin 3), SCL PH_11 (header pin 5).
+// Separate from the Tic's bus (WireTic) in stepper.cpp.
+arduino::MbedI2C WireBar(PH_12, PH_11);   // SDA, SCL
+
 static MS5837 sensor;
 bool sensorOk = false;
 
+// Atmospheric reference (Pa) subtracted from absolute pressure to get depth. Seeded with
+// the MS5837 library's default; sensorTare() overwrites it with a real in-air reading.
+static float atmPa = 101300.0f;
+static const float GRAVITY_M_S2 = 9.80665f;
+
 bool sensorInit() {
-    Wire.begin();
-    if (!sensor.init()) {
+    WireBar.begin();
+    if (!sensor.init(WireBar)) {
         Serial.println("MS5837 FAILED — depth readings will read 0");
         sensorOk = false;
         return false;
@@ -32,8 +41,28 @@ SensorReading readSensor() {
     SensorReading r = {0.0f, 0.0f, 0.0f};
     if (!sensorOk) return r;
     sensor.read();
-    r.depth_m       = sensor.depth();
-    r.pressure_mbar = sensor.pressure();
+    r.pressure_mbar = sensor.pressure();              // mbar (02BA model)
     r.temp_c        = sensor.temperature();
+    // Compute depth ourselves instead of sensor.depth(), which hardcodes a 101300 Pa
+    // atmospheric reference. Using the tared atmPa removes the weather/altitude bias.
+    // 1 mbar = 100 Pa, so pressure_mbar*100 is absolute pressure in Pa.
+    r.depth_m       = (r.pressure_mbar * 100.0f - atmPa) / (FLUID_DENSITY * GRAVITY_M_S2);
     return r;
+}
+
+float sensorTare() {
+    if (!sensorOk) return atmPa;
+    // Average several reads to beat down sensor noise on the reference.
+    const int N = 10;
+    float acc = 0.0f;
+    for (int i = 0; i < N; i++) {
+        sensor.read();
+        acc += sensor.pressure() * 100.0f;   // mbar → Pa
+        delay(25);
+    }
+    atmPa = acc / (float)N;
+    Serial.print("Sensor tared: atmospheric reference = ");
+    Serial.print(atmPa);
+    Serial.println(" Pa");
+    return atmPa;
 }

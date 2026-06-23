@@ -47,7 +47,13 @@ bool MS5837::init(TwoWire &wirePort) {
 		_i2cPort->endTransmission();
 
 		_i2cPort->requestFrom(MS5837_ADDR,2);
-		C[i] = (_i2cPort->read() << 8) | _i2cPort->read();
+		// Read into named locals first: the order of two read() calls inside one
+		// expression is unspecified in C++, which would silently swap the calibration
+		// bytes on some compilers (and fail the CRC). The D1/D2 reads below are already
+		// split across statements, so only this one needed fixing.
+		uint8_t msb = _i2cPort->read();
+		uint8_t lsb = _i2cPort->read();
+		C[i] = ((uint16_t)msb << 8) | lsb;
 	}
 
 	// Verify that data is correct with CRC

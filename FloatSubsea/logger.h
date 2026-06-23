@@ -3,7 +3,8 @@
 #include "sensor.h"
 
 // =================================================================================
-// logger.h — Onboard ring buffer for mission depth/pressure samples.
+// logger.h — Onboard fixed bounded buffer for mission depth/pressure samples.
+// (Fills once up to MAX_SAMPLES and then stops; it does NOT overwrite oldest — not a ring.)
 //
 // WiFi does not propagate underwater, so packets sent live during a dive are lost.
 // We buffer samples on the float during the mission and dump them topside (over the

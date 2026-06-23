@@ -96,22 +96,40 @@ static void handleCommand(const String& line) {
         sendStatus("ok");
 
     } else if (strcmp(cmd, "extend") == 0) {
-        moveToPosition(totalTravelSteps);
-        sendStatus("extended");
+        // Manual motor commands are blocked while a mission owns the actuator — otherwise
+        // the operator and the depth controller fight over the plunger every tick.
+        if (getMissionMode() != MissionMode::NONE) { sendStatus("busy — abort first"); }
+        else { moveToPosition(totalTravelSteps); sendStatus("extended"); }
 
     } else if (strcmp(cmd, "retract") == 0) {
-        moveToPosition(0);
-        sendStatus("retracted");
+        if (getMissionMode() != MissionMode::NONE) { sendStatus("busy — abort first"); }
+        else { moveToPosition(0); sendStatus("retracted"); }
 
     } else if (strcmp(cmd, "step") == 0) {
-        long n = doc["steps"] | 0L;
-        // Same failure mode MAX_TRAVEL_STEPS guards against in driveToLimit: a
-        // typo'd count with a failed limit switch would grind the hard stop for
-        // minutes (and a full-stroke move already covers the real travel).
-        n = constrain(n, -MAX_TRAVEL_STEPS, MAX_TRAVEL_STEPS);
-        if      (n > 0) moveSteps( n, +1);
-        else if (n < 0) moveSteps(-n, -1);
-        sendStatus("stepped");
+        if (getMissionMode() != MissionMode::NONE) { sendStatus("busy — abort first"); }
+        else {
+            long n = doc["steps"] | 0L;
+            // Same failure mode MAX_TRAVEL_STEPS guards against in driveToLimit: a
+            // typo'd count with a failed limit switch would grind the hard stop for
+            // minutes (and a full-stroke move already covers the real travel).
+            n = constrain(n, -MAX_TRAVEL_STEPS, MAX_TRAVEL_STEPS);
+            if      (n > 0) moveSteps( n, +1);
+            else if (n < 0) moveSteps(-n, -1);
+            sendStatus("stepped");
+        }
+
+    } else if (strcmp(cmd, "tare") == 0) {
+        // Re-zero the depth reference against in-air atmospheric pressure (dock use).
+        // Refuse while a mission is active or if we don't look like we're at the surface —
+        // taring underwater would fold the water column into the reference.
+        if (getMissionMode() != MissionMode::NONE) {
+            sendStatus("busy — abort first");
+        } else if (readSensor().depth_m > BOOT_SURFACE_DEPTH_M) {
+            sendStatus("tare refused — not at surface");
+        } else {
+            sensorTare();
+            sendStatus("tared");
+        }
 
     } else if (strcmp(cmd, "start_competition") == 0) {
         if (getMissionMode() != MissionMode::NONE) {
@@ -139,8 +157,10 @@ static void handleCommand(const String& line) {
         sendStatus("aborted");
 
     } else if (strcmp(cmd, "get_log") == 0) {
-        // Dump the buffered mission profile topside (call after surfacing).
-        logDump();
+        // Dump the buffered mission profile topside (call after surfacing). Blocked during
+        // a mission: the dump is a long blocking loop that would freeze depth control.
+        if (getMissionMode() != MissionMode::NONE) sendStatus("busy — get_log after surfacing");
+        else logDump();
 
     } else {
         sendStatus("unknown cmd");

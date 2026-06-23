@@ -19,7 +19,9 @@ extern volatile unsigned long limitExtHitMs;
 extern volatile unsigned long limitRetHitMs;
 
 // Configure I2C + the Tic, attach limit switch interrupts, energize the motor.
-void stepperInit();
+// Returns false if the Tic does not acknowledge over I2C (absent/miswired/wrong address)
+// so setup() can skip homing rather than block on an unresponsive controller.
+bool stepperInit();
 
 // De-energize the Tic — drops coil current to prevent overheating. Call after
 // every move.
@@ -32,8 +34,10 @@ void stepperSetZero();
 // Move n steps in direction. Stops early on limit. Calls stepperOff() at end.
 void moveSteps(long n, int direction);
 
-// Drive until the corresponding limit fires. Used for homing.
-void driveToLimit(int direction);
+// Drive until the corresponding limit fires. Used for homing. Returns true if a limit
+// switch actually triggered; false if it bailed on the step cap / I2C timeout (in which
+// case the stop position is meaningless — callers must not zero or measure against it).
+bool driveToLimit(int direction);
 
 // Move to an absolute step position.
 void moveToPosition(long target);

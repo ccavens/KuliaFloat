@@ -92,7 +92,10 @@ class FloatClient:
                                 self.rx_queue.put({"_sys": "bad_json", "raw": line})
 
             except Exception as exc:
-                self.rx_queue.put({"_sys": "error", "msg": str(exc)})
+                # Don't surface the socket error that our own stop() triggers (closing the
+                # socket makes the blocking recv() raise) — the user asked to disconnect.
+                if not self._stop:
+                    self.rx_queue.put({"_sys": "error", "msg": str(exc)})
             finally:
                 self.connected = False
                 with self._lock:
@@ -237,6 +240,8 @@ class TopsideApp(tk.Tk):
             ("Status",  lambda: self._send({"cmd": "status"})))
         row(("Extend",  lambda: self._send({"cmd": "extend"})),
             ("Retract", lambda: self._send({"cmd": "retract"})))
+        # Zero the depth reference to atmospheric — run on the dock, in air, before launch.
+        row(("Tare (air)", lambda: self._send({"cmd": "tare"})),)
 
         step_r = ttk.Frame(frame)
         step_r.pack(fill="x", pady=2)
@@ -560,10 +565,17 @@ class TopsideApp(tk.Tk):
         t = msg.get("type", "")
 
         if t == "telemetry":
-            for key in ("depth_m", "pressure_mbar", "temp_c", "pos_steps"):
+            # Coerce to float explicitly: ArduinoJson serializes whole-valued floats
+            # without a decimal point (0.0 → "0"), so they arrive as Python ints and would
+            # otherwise render as "0" instead of "0.000".
+            for key in ("depth_m", "pressure_mbar", "temp_c"):
                 if key in msg:
-                    v = msg[key]
-                    self._telem[key].set(f"{v:.3f}" if isinstance(v, float) else str(v))
+                    try:
+                        self._telem[key].set(f"{float(msg[key]):.3f}")
+                    except (TypeError, ValueError):
+                        self._telem[key].set(str(msg[key]))
+            if "pos_steps" in msg:
+                self._telem["pos_steps"].set(str(msg["pos_steps"]))
 
             depth = msg.get("depth_m", 0.0)
             t_s   = msg.get("t_ms", 0) / 1000.0
@@ -588,6 +600,9 @@ class TopsideApp(tk.Tk):
 
         elif t == "comp_status":
             self._handle_comp_status(msg)
+
+        elif t == "test_status":
+            self._handle_test_status(msg)
 
         elif t == "fault":
             self._handle_fault(msg)
@@ -656,6 +671,11 @@ class TopsideApp(tk.Tk):
         if state == "COMPLETE":
             self._comp_profile_var.set("Profile: COMPLETE ✓")
             self._btn_start_comp.config(state="normal")
+
+    def _handle_test_status(self, msg: dict):
+        # Firmware pushes this on every test-mode transition (DESCENDING/HOLDING/
+        # ASCENDING/COMPLETE/IDLE), so the Test tab reflects live state.
+        self._test_state_var.set(msg.get("state", "?"))
 
     def _handle_fault(self, msg: dict):
         reason  = msg.get("reason", "UNKNOWN")

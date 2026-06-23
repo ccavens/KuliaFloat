@@ -29,31 +29,62 @@ void setup() {
     // No while(!Serial) — float boots headless without a USB host.
 
     // --- Module init ---
-    stepperInit();
+    bool stOk = stepperInit();
+    if (!stOk) Serial.println("WARNING: stepper/Tic offline — homing skipped, motor unavailable");
 
     bool sOk = sensorInit();
     if (!sOk) Serial.println("WARNING: sensor offline — depth control unavailable");
 
-    // --- Homing ---
-    // If sensor reads submerged at boot (e.g. power cycle in water), driving to
-    // the retracted limit first would make the float sink further before recovering.
-    // Safe fallback: skip straight to extended so it always tries to surface.
+    // --- Depth reference tare ---
+    // Zero the depth reference against the real in-air atmospheric pressure so depth isn't
+    // biased by the library's fixed 101300 Pa assumption. Guarded: tare ONLY if the float
+    // looks like it's in air at boot. The first read uses the default reference; if it
+    // shows we're at/near the surface it's safe to tare and re-read. Taring while
+    // submerged would fold the water column into the reference (every depth would read ~0).
     SensorReading boot = readSensor();
-    if (sOk && boot.depth_m > BOOT_SURFACE_DEPTH_M) {
+    if (sOk && boot.depth_m <= BOOT_SURFACE_DEPTH_M) {
+        sensorTare();
+        boot = readSensor();   // refresh with the tared reference (≈ 0 m in air)
+    }
+
+    // --- Homing ---
+    if (!stOk) {
+        // Tic didn't answer — don't block on moves it can't perform. The MOVE_TIMEOUT_MS
+        // escape would bound each move anyway, but skipping homing is cleaner.
+        Serial.println("Homing skipped (Tic unavailable). totalTravelSteps = 0");
+    } else if (sOk && boot.depth_m > BOOT_SURFACE_DEPTH_M) {
+        // If sensor reads submerged at boot (e.g. power cycle in water), driving to
+        // the retracted limit first would make the float sink further before recovering.
+        // Safe fallback: skip straight to extended so it always tries to surface.
         Serial.println("Homing: submerged at boot — driving to extended only");
         driveToLimit(+1);
         totalTravelSteps = currentSteps;
         Serial.println("WARNING: total travel unknown — recalibrate at surface");
     } else {
+        // Surface boot: full two-point home. Each pass MUST actually reach its switch;
+        // if driveToLimit() bails on the step cap or an I2C timeout the stop position is
+        // meaningless, so we must not zero or measure travel against it.
         Serial.println("Homing: seeking retracted limit...");
-        driveToLimit(-1);
-        stepperSetZero();   // define the retracted limit as position 0 (zeros the Tic)
-        Serial.println("Homing: seeking extended limit...");
-        driveToLimit(+1);
-        totalTravelSteps = currentSteps;
-        Serial.print("Total travel: ");
-        Serial.print(totalTravelSteps);
-        Serial.println(" steps");
+        if (!driveToLimit(-1)) {
+            // Never reached the retracted switch — a zero set here would be garbage.
+            // Fail safe to maximum buoyancy and leave travel uncalibrated.
+            Serial.println("WARNING: retract homing failed (no limit hit) — driving to extended, travel unknown; recalibrate at surface");
+            driveToLimit(+1);
+            totalTravelSteps = currentSteps;
+        } else {
+            stepperSetZero();   // define the retracted limit as position 0 (zeros the Tic)
+            Serial.println("Homing: seeking extended limit...");
+            if (!driveToLimit(+1)) {
+                // Zeroed correctly, but never reached the far end: travel is unreliable.
+                Serial.println("WARNING: extend homing failed (no limit hit) — travel unknown; recalibrate at surface");
+                totalTravelSteps = currentSteps;
+            } else {
+                totalTravelSteps = currentSteps;
+                Serial.print("Total travel: ");
+                Serial.print(totalTravelSteps);
+                Serial.println(" steps");
+            }
+        }
     }
 
     bool cOk = commsInit();

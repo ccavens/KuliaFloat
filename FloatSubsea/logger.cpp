@@ -6,7 +6,7 @@
 #include "comms.h"
 
 // =================================================================================
-// logger.cpp — Fixed-size ring buffer of mission samples (see logger.h).
+// logger.cpp — Fixed-size bounded buffer of mission samples (fills once, see logger.h).
 // =================================================================================
 
 struct LogSample {

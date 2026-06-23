@@ -13,8 +13,9 @@
 // stay wired to the Portenta (LIMIT_* below) — homing/fail-safe is NOT delegated to
 // the Tic. Install Pololu's "Tic" library (tic-arduino) via the Arduino IDE.
 
-// Tic I2C device number → 7-bit address (device 14 = 0x0E). Shares the Wire bus
-// with the Bar02 depth sensor at 0x76 — distinct addresses, no conflict.
+// Tic I2C device number → 7-bit address (device 14 = 0x0E). The Tic and the Bar02 depth
+// sensor are on SEPARATE hardware I2C peripherals: Tic on SDA PH_8 / SCL PH_7 (see WireTic
+// in stepper.cpp); Bar02 at 0x76 on SDA PH_12 / SCL PH_11 (see WireBar in sensor.cpp).
 const uint8_t TIC_I2C_ADDRESS = 14;
 
 // Step mode. The T500 supports ONLY full / half / quarter / eighth (no 1/16, 1/32).
@@ -44,9 +45,20 @@ const uint32_t TIC_STARTING_SPEED = 0;        // ramp from rest (raise to skip l
 const uint32_t TIC_MAX_ACCEL      = 200000;   // 2000 full-steps/s² (~0.3 s to max speed)
 const uint32_t TIC_MAX_DECEL      = 200000;
 
-// Set to -1 if limit switches are not installed
-const int LIMIT_RETRACTED = 6;
-const int LIMIT_EXTENDED  = 7;
+// Limit switches — normally-closed (NC), wired between a GPIO and GND, read with
+// INPUT_PULLUP + a RISING-edge interrupt: not at limit (NC closed) = LOW; at limit
+// (NC opens) or a broken wire = HIGH (the fail-safe meaning — homing/fault logic
+// drives to max buoyancy). Pin map verified empirically 2026-06-23:
+//   RETRACTED → header pin 13, H7 PG_10, EXTI line 10.
+//   EXTENDED  → header pin 38 ("I2S SDI"), H7 PI_2, EXTI line 2.
+//   PJ_9 (header pin 10 "RX3", an old "EXTENDED" label) is NOT connected — do not use.
+//   PE_11 was a still older stale label — also not connected.
+// Typed PinName (not int): on this core (-DUSE_ARDUINO_PINOUT) a bare int would bind to the
+// pin_size_t pinMode/digitalRead/attachInterrupt overloads and resolve PG_10/PI_2 to the
+// WRONG physical pins. The stepper.cpp ">= 0" / "< 0" not-installed guards still work
+// because mbed NC promotes to int -1. Set to NC if a limit switch is not installed.
+const PinName LIMIT_RETRACTED = PG_10;
+const PinName LIMIT_EXTENDED  = PI_2;
 
 // Limit switch debounce (ms): flag clears only after pin returns LOW for this long.
 const unsigned int DEBOUNCE_MS = 10;
@@ -57,6 +69,14 @@ const unsigned int DEBOUNCE_MS = 10;
 // or the homing extend pass stops short and mis-measures travel. Set to ~1.2× the
 // measured stroke (full step ≈ 25 steps/mm, so a 100 mm stroke ≈ 2500 steps).
 const long MAX_TRAVEL_STEPS = 3000;
+
+// Wall-clock cap on any single blocking move/homing loop, independent of step
+// progress. If the Tic stops responding over I2C, getCurrentPosition() freezes and the
+// step-count cap above never advances — without a time limit the loop would spin
+// forever. This matters most during BOOT HOMING, which runs before the watchdog starts
+// (so a hang there is unrecoverable). MUST exceed the longest legitimate move: a full
+// travel at TIC_MAX_SPEED (≈ 2500 steps / 600 steps·s⁻¹ ≈ 4 s) plus accel ramp.
+const unsigned long MOVE_TIMEOUT_MS = 8000UL;
 
 // --- Sensor ----------------------------------------------------------------------
 // 997.0 = fresh water; change to 1029.0 for seawater
@@ -112,8 +132,12 @@ const float SENSOR_OFFSET_TOP_M    = 0.00f;
 // =================================================================================
 
 // Once the float has begun descending, depth at or below this value triggers a
-// SURFACE_BREACH fault, halts the mission, and logs a fault event.
-const float SURFACE_BREACH_THRESHOLD_M = 0.00f;
+// SURFACE_BREACH fault, halts the mission, and logs a fault event. Set slightly negative
+// (below 0 = the tared waterline, and below the COMP_SURFACE_MIN_M hold floor) so a few
+// cm of depth noise during the surface hold can't trip a spurious breach; depth only
+// reads this negative if the sensor has actually lifted clear of the water. Accurate
+// behaviour depends on the in-air pressure tare done at boot (see sensorTare()).
+const float SURFACE_BREACH_THRESHOLD_M = -0.05f;
 
 // The surface-breach check stays DISARMED until the float first descends past this
 // depth. Without it, a mission started at the surface (depth ≈ 0.00 ± noise) trips
